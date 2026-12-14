@@ -7,7 +7,7 @@ import re
 import stat
 import threading
 
-MAX_BYTES = 12 * 1024 * 1024
+MAX_BYTES = 20 * 1024 * 1024
 SLOT = threading.Lock()
 _LOCK = threading.Lock()
 _MODELS = {}

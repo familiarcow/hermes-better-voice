@@ -12,7 +12,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 MAX_CHUNK = 2 * 1024 * 1024
-MAX_WAV = 40 * 1024 * 1024
+MAX_WAV = 20 * 1024 * 1024
 
 
 def _engine():
@@ -162,6 +162,8 @@ async def recover(request: Request, take_id: str = '', client_id: str = ''):
     except Exception:
         return _bad('bad_wav')
     eng = _engine()
+    if len(pcm) > sys.modules['_better_voice_engine'].MAX_TAKE_BYTES:
+        return _bad('take_too_long', 413)
     t = eng.get(take_id)
     if t is not None and t.state in ('queued', 'finalizing', 'done'):
         return t.info()
