@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.3
+- **Hermes 1.0 compatibility:** dropped unused `python_dependencies` pins from `plugin.yaml` so Hermes updates no longer auto-disable the plugin, and added an inline dictation-bar notice if the server half is disabled.
+- **Clean Escape abort:** pressing Esc while recording or transcribing cleanly discards the dictation without transcribing, inserting, or playing a stop beep.
+- **Theme & layout polish:** recording indicator stays red while other accents follow Hermes Desktop's accent color; added row padding and right/bottom clearance; removed noisy status toasts (keeping only actionable Undo, clipboard, restore, and error notices).
+- **Security & reliability hardening:** bounded multipart upload reads (`limit + 1`) and validated `take_id`/`offset` on all routes; aligned 10-minute audio caps across engine, API, and `local_stt` (20 MB); capped in-memory takes at 64, freed PCM buffers after decode/cancel, and locked `spool/` permissions to `0700`; fixed cross-chat/wrong-pane caret insertion; stopped idle `requestAnimationFrame` polling and closed `AudioContext` on plugin dispose; pinned `setup_runtime.py` helper deps, cleaned up its temporary setup venv, and added a `faster-whisper` check.
+- **Version parity & docs:** `engine.py` now reads `VERSION` from `plugin.yaml`, `tests/smoke.py` guards version parity and `python_dependencies`, and `README.md` was rewritten to match the current app.
+
 ## 1.0.2
 - Dictation now lands where your cursor is: with text highlighted in the composer it replaces the highlight, with the cursor mid-text it inserts there. Short fixes are lowercased and lose the trailing period so they read as part of the sentence. Replacements never auto-send.
 - Holding the trigger key over highlighted text dictates over it instead of typing a space over it (a quick tap still types the space).
