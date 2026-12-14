@@ -570,7 +570,7 @@ export default {
       cancelAnimationFrame(raf)
       raf = 0
       clearLevel()
-      beep('stop')
+      if (why !== 'discard') beep('stop')
       scheduleWarmClose()
       if (t.n / 16000 < MIN_TAKE_S) {
         // accidental tap/hold: drop it
@@ -1014,6 +1014,10 @@ export default {
     const discardTakes = target => {
       const mine = S.takes.filter(t => t.target === target && (t.state === 'recording' || t.state === 'processing'))
       if (!mine.length && !(starting && !S.recording)) return false
+      if (hold) {
+        clearTimeout(hold.timer)
+        hold = null
+      }
       if (starting && !S.recording) discardWanted = true // the mic is still warming up: drop the take the moment it exists
       for (const t of mine) {
         if (t === S.recording) stopTake('discard')
@@ -1024,6 +1028,7 @@ export default {
         S.takes = S.takes.filter(x => x !== t)
       }
       settleSends()
+      drain()
       notify()
       return true
     }
