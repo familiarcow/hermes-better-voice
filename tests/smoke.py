@@ -16,7 +16,14 @@ def check(name, cond, extra=''):
     global ok; ok &= bool(cond); print(('PASS' if cond else 'FAIL'), name, extra)
 
 # a pinned python_dependencies entry can make a Hermes update fail its env build and silently disable the plugin
-check('plugin.yaml declares no python_dependencies', 'python_dependencies' not in open(P + '/plugin.yaml').read())
+yaml_text = open(P + '/plugin.yaml').read()
+check('plugin.yaml declares no python_dependencies', 'python_dependencies' not in yaml_text)
+yaml_ver = next((l.split(':', 1)[1].strip().strip('"\'') for l in yaml_text.splitlines() if l.startswith('version:')), '')
+dash_ver = json.loads(open(P + '/dashboard/manifest.json').read()).get('version', '')
+js_head = open(P + '/desktop/plugin.js').read(200)
+check('versions match across plugin.yaml, dashboard/manifest.json, engine.py, desktop/plugin.js',
+      bool(yaml_ver) and yaml_ver == dash_ver == eng_mod.VERSION and f'v{yaml_ver}' in js_head,
+      f'yaml={yaml_ver} dash={dash_ver} engine={eng_mod.VERSION}')
 
 print(c.get(B + '/health').json())
 

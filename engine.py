@@ -24,7 +24,17 @@ import uuid
 import wave
 from pathlib import Path
 
-VERSION = '0.2.0'
+def _read_version():
+    try:
+        for line in (Path(__file__).resolve().parent / 'plugin.yaml').read_text().splitlines():
+            if line.startswith('version:'):
+                return line.split(':', 1)[1].strip().strip('"\'')
+    except OSError:
+        pass
+    return '0.0.0'
+
+
+VERSION = _read_version()
 MAX_TAKE_BYTES = 600 * 32000          # 600 s of 16 kHz s16le
 MAX_TAKES = 64                        # cap on concurrent/unacked takes in memory
 LIVE_IDLE_S = 20                      # recording take with no audio this long -> detach worker
