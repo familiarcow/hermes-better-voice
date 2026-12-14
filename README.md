@@ -1,91 +1,142 @@
 # Better Voice
 
-Fully local dictation for Hermes Desktop.
+Fully local voice dictation for Hermes Desktop.
 
-- **Live words while you speak**, then an **accurate final pass** when you stop.
-- **Record the next take while earlier ones transcribe.** Each take is its own row, inserted in order. Nothing is sent unless you want it to be.
-- **Queued send**: press Enter while a take is transcribing and it sends once the text lands. Optional auto-send after transcribing, with a countdown ring you can cancel (record again or click ✕). Attachments go along.
-- **Never loses speech**: cancel with ×, then Undo. If the app quits or the network drops, unfinished takes can be restored from ⌘K → "Better Voice: restore recent dictations".
-- **Your keys**: hold Space, or pick any key or mouse button; hold or tap the mic.
-- **No cloud.** Audio never leaves your machine.
+- **Live preview + accurate final pass:** words stream in while you talk (Moonshine), then get replaced with an accurate final transcription when you stop (Whisper `large-v3-turbo` via `faster-whisper`).
+- **Overlapping takes:** keep dictating while earlier takes finish transcribing. Each take gets its own row in the dictation bar and lands in order.
+- **Insert at cursor or replace highlighted text:** place your cursor mid-sentence or highlight a phrase and hold Space (a quick tap still types a space). Short fixes automatically drop trailing punctuation and match capitalization, and replacements never auto-send.
+- **Clean Escape abort:** press `Esc` while recording or transcribing to quit cleanly — nothing is transcribed or inserted.
+- **Queued send & optional auto-send:** press `Enter` while transcribing to send once the text lands, or enable auto-send for an in-bar countdown ring (type, record again, click `✕`, or press `Esc` to cancel). Attachments go along when the composer's Send button is available.
+- **Crash & dropout recovery:** cancelling a row with `✕` offers Undo. Unfinished takes are spooled locally and recoverable via `⌘K` → **Better Voice: restore recent dictations**; failed takes can be retried via `⌘K` → **Better Voice: retry failed dictations**.
+- **Your trigger:** hold `Space` (works even when focus is on the chat instead of the composer), pick any key or mouse button, or hold/tap the mic button.
+- **100% local:** audio never leaves your machine (or your own Hermes host).
 
-Tested on macOS (Apple Silicon). Needs Hermes 0.23+ and, for the live-preview setup, Python 3.10+ on the machine (the setup script finds it).
+---
 
-## How it works (and why two models)
+## Architecture
 
-| Part | What it does |
-|---|---|
-| **Moonshine** (small streaming model, ~0.1 s lag, ~1 CPU core) | Produces the *live preview* while you talk. Fast, but makes more mistakes, especially on names. Optional. |
-| **Whisper large-v3-turbo** (via faster-whisper, ~1.6 GB) | Produces the *final text* once you stop and replaces the preview. Accurate, but works on whole recordings, so it can't type as you speak. |
-| **Gateway half** (`engine.py`, Python) | Runs wherever Hermes runs. Receives audio, runs both models, keeps finished text safe. |
-| **Desktop half** (`desktop/plugin.js`) | Runs inside Hermes Desktop. Records the mic, draws the rows, settings page, sending. |
+Better Voice has two halves that work together:
 
-Both halves are needed. If either is missing, Hermes falls back to its stock microphone.
+| Component | Where it runs | What it does |
+|---|---|---|
+| **Gateway half** (`engine.py`, `dashboard/plugin_api.py`, `provider.py`) | Your Hermes host | Serves `/api/plugins/better-voice/*`, manages up to 2 isolated Moonshine worker subprocesses for live preview, and runs a single FIFO `faster-whisper` queue for final transcription (shared with Hermes's stock STT provider). |
+| **Desktop half** (`desktop/plugin.js`) | Hermes Desktop | Captures mic audio (16 kHz mono PCM), streams offset-addressed chunks with retries, renders the dictation bar & settings page, and handles cursor insertion, Escape abort, and sending. |
+
+Both halves are required. If the server plugin is disabled (for example after a Hermes upgrade), the dictation bar shows an inline notice with the command to re-enable it.
+
+### Why two models?
+
+- **Moonshine** (`small` or `medium` English streaming, ~0.1 s lag, isolated venv): fast enough to show words as you speak, but less accurate on names and jargon. Optional (`--live none` skips it).
+- **Whisper `large-v3-turbo`** (via `faster-whisper`, ~1.6 GB): accurate whole-utterance transcription once you stop talking.
+
+---
+
+## Requirements
+
+- **Hermes 1.0+** (also works on 0.23+) with **`faster-whisper`** installed in Hermes's Python environment (included with Hermes's local STT / `stt-whisper` support).
+  - `plugin.yaml` intentionally omits `python_dependencies` so Hermes updates never hit version conflicts and auto-disable the plugin.
+- **Python 3.10+** on the Hermes host for `setup_runtime.py` (macOS's system Python 3.9 is too old; the script auto-detects Homebrew/newer Pythons).
+- Tested on **macOS (Apple Silicon)**.
+
+---
 
 ## Install
 
-Repo: https://github.com/FamiliarCow/hermes-better-voice
+Repo: `https://github.com/FamiliarCow/hermes-better-voice`
 
-1. **Install the plugin** on the machine that runs Hermes:
-   ```
-   hermes plugins install FamiliarCow/hermes-better-voice
-   python3 ~/.hermes/plugins/better-voice/setup_runtime.py
-   hermes plugins enable better-voice
-   hermes config set stt.provider better_voice
-   hermes config set stt.streaming true
-   ```
-   `setup_runtime.py` is the only step that downloads anything (Moonshine ~100 MB, Whisper turbo ~1.6 GB). It prints the exact config commands for the choices you make; `--check` shows what is installed.
-2. **Desktop half.**
-   - If Hermes Desktop runs on the **same machine** as Hermes, Hermes copies `desktop/plugin.js` into the app on the next Rescan or app restart. Open Capabilities → Plugins, turn Better Voice on for the desktop, and Rescan if needed.
-   - If the app runs on a **different machine** (remote gateway), the Plugins page shows the desktop half as "unavailable (remote backend)". Use **Install from Git** with the Desktop target checked and the same repo, or copy `desktop/plugin.js` to `~/.hermes/desktop-plugins/better-voice/plugin.js` on that machine.
-   - Then ⌘K → "Reload desktop plugins".
-3. Hold Space in the composer and talk.
+### 1. Server half (on the machine running Hermes)
 
-If you have another dictation plugin (for example `hold-to-talk` or `voice-hud`), remove it from `~/.hermes/desktop-plugins` first; they fight over the same keys.
+```bash
+hermes plugins install FamiliarCow/hermes-better-voice
+python3 ~/.hermes/plugins/better-voice/setup_runtime.py
+hermes plugins enable better-voice
+hermes config set stt.provider better_voice
+hermes config set stt.streaming true
+```
 
-## Choose your setup
+`setup_runtime.py` is the only step that uses the network (downloads Moonshine ~100–300 MB into `~/.hermes/better-voice/venv` and the Whisper weights ~1.6 GB into the Hugging Face cache, then cleans up its temporary setup venv). Run `python3 ~/.hermes/plugins/better-voice/setup_runtime.py --check` at any time to verify what is installed, including `faster-whisper`.
 
-| You want | Run |
+### 2. Desktop half (on the machine running Hermes Desktop)
+
+- **Same machine as Hermes:** Hermes syncs `desktop/plugin.js` automatically on Rescan or restart. Open **Capabilities → Plugins**, enable Better Voice for Desktop, and run `⌘K` → **Reload desktop plugins**.
+- **Remote Hermes host:** install the desktop half via **Install from Git** (Desktop target checked), or copy `desktop/plugin.js` to `~/.hermes/desktop-plugins/better-voice/plugin.js` on your laptop, then run `⌘K` → **Reload desktop plugins**.
+
+If you previously installed another dictation plugin (such as `hold-to-talk` or `voice-hud`), remove it from `~/.hermes/desktop-plugins` so they don't compete for the same keys.
+
+### 3. Use it
+
+Hold **Space** in the composer and speak. Release to finalize, or press **Esc** to abort cleanly.
+
+---
+
+## Model options
+
+| Goal | Command |
 |---|---|
 | Default: live preview + best accuracy | `setup_runtime.py` |
-| More accurate live text, more CPU (~1.7 cores) | `setup_runtime.py --live medium` |
-| Lightest install, no live words | `setup_runtime.py --live none` |
-| Less RAM for the final pass | `setup_runtime.py --final small.en` |
+| Better live preview, more CPU (~1.7 cores) | `setup_runtime.py --live medium` |
+| Lightest install, no live preview | `setup_runtime.py --live none` |
+| Lower RAM for final transcription | `setup_runtime.py --final small.en` |
 
-The final model defaults to `large-v3-turbo`; change it any time with `hermes config set stt.better_voice.final_model small.en`.
+You can change the final model later with:
 
-Hints for names and jargon the models get wrong: `hermes config set stt.prompt "Your Company, Colleague Name, ProductName"`.
+```bash
+hermes config set stt.better_voice.final_model small.en
+```
+
+Bias the model toward names, acronyms, and project jargon:
+
+```bash
+hermes config set stt.prompt "Your Company, Colleague Name, ProductName"
+```
+
+---
 
 ## Settings
 
-Settings → Plugins → Better Voice (or ⌘K → "Better Voice: settings"): hold-to-talk trigger, hold delay, start/stop sound (Off, Soft sub, Marimba), insert style, live preview on/off, auto-send and its delay, include attachments, hide the stock voice-conversation button. Defaults are neutral; the plugin never hides stock UI unless you ask.
+Open **Settings → Plugins → Better Voice** (or `⌘K` → **Better Voice: settings**):
 
-## Privacy
+- **Trigger:** hold-to-talk key or mouse button (default `Space`), plus hold delay.
+- **Feedback:** start/stop sound (`Off`, `Soft sub` default, or `Marimba` with preview), live preview on/off.
+- **Insertion:** insert style (`space` or `newline`).
+- **Sending:** auto-send after transcribing (off by default), countdown delay, include attachments.
+- **UI:** optionally hide Hermes's stock voice-conversation button (off by default). Recording indicators stay red; other accents follow your Hermes Desktop theme.
 
-- All transcription runs on the machine running Hermes. This plugin sends no audio or text to any service.
-- Each take's audio is written to `$HERMES_HOME/better-voice/spool/` (permissions 0600) so it survives a crash, and removed when the text is delivered or after 24 hours. Finished but undelivered text is kept 6 hours for "Restore".
-- The only network use is `setup_runtime.py`, when you run it.
+---
 
-## Known limits
+## Privacy & limits
 
-- A background take landing moves your caret to the end of the draft.
-- Undo after cancelling doesn't bring back a queued send.
-- Mic detection uses the English button labels; if it fails, the stock mic still works.
-- Auto-send with attachments falls back to text-only when the agent is busy.
-- Tested on macOS (Apple Silicon) only; not tested on a fresh machine or on other platforms.
+- **Local only:** zero external network requests at runtime; only `setup_runtime.py` downloads models when you run it.
+- **Spooling:** ended takes (up to 10 minutes / 20 MB each) are spooled to `$HERMES_HOME/better-voice/spool/` (directory `0700`, files `0600`) so they survive a crash or restart. Spool files are deleted as soon as the desktop acknowledges delivery (or after 24 hours). Undelivered finished text is retained in memory for up to 6 hours for Restore; raw PCM buffers are freed as soon as transcription finishes or is cancelled.
+- **Known limits:**
+  - Mic and Send button detection rely on English ARIA labels; if a label isn't matched, stock Hermes controls still work.
+  - Auto-send with attachments falls back to text-only if the agent is busy and the Send button is disabled.
+  - Undo after clicking `✕` restores the dictation but does not re-queue a cancelled send.
+  - Tested on macOS (Apple Silicon) only.
+
+---
 
 ## Tests
 
-Gateway engine tests (need a short 16 kHz speech WAV of your own):
-```
+Gateway engine and hardening tests (pass any short 16 kHz mono WAV):
+
+```bash
 python tests/smoke.py your.wav
 python tests/hardening.py your.wav
 ```
 
-## Roll back / uninstall
+---
 
-`hermes plugins disable better-voice`, `hermes config set stt.provider <your previous provider>`, delete `~/.hermes/desktop-plugins/better-voice`.
+## Uninstall / roll back
+
+```bash
+hermes plugins disable better-voice
+hermes config set stt.provider <previous-provider>
+rm -rf ~/.hermes/desktop-plugins/better-voice
+```
+
+---
 
 ## Licence
 
-MIT. See `LICENSE` and `NOTICE.md` (Moonshine, faster-whisper, smart-dictation's `local_stt`).
+MIT. See `LICENSE` and `NOTICE.md` (Moonshine, `faster-whisper`, and `smart-dictation`'s `local_stt.py`).
