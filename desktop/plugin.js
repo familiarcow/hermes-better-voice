@@ -933,6 +933,16 @@ export default {
     }
 
     const cdToastId = key => `lw-send-${key}`
+    let sendRaf = 0
+    const sendLoop = () => {
+      sendRaf = 0
+      if (disposed || !countdowns.size) return
+      notify()
+      sendRaf = requestAnimationFrame(sendLoop)
+    }
+    const ensureSendLoop = () => {
+      if (!sendRaf && countdowns.size && !disposed) sendRaf = requestAnimationFrame(sendLoop)
+    }
     // msg: replacement toast text; null = let the countdown toast expire on its own (≤ 1.6 s)
     const cancelCountdown = (key, msg) => {
       const cd = countdowns.get(key)
@@ -952,6 +962,7 @@ export default {
       if (old) old.stop?.()
       const cd = { key, target, addr, stored, left: P().autoSendDelaySec, stop: null, tick: Date.now() }
       countdowns.set(key, cd)
+      ensureSendLoop()
       const cancelAction = {
         label: 'Cancel',
         onClick: () => cancelCountdown(key, 'Auto-send cancelled; text left in composer')
@@ -1743,13 +1754,6 @@ export default {
           : null
       return jsx('div', { ref, 'data-lw-bar': '', style: { display: 'contents' }, children: [offRow, bar, ...sendRows] })
     }
-    let sendRaf = 0
-    const sendLoop = () => {
-      sendRaf = requestAnimationFrame(sendLoop)
-      if (countdowns.size) notify()
-    }
-    sendRaf = requestAnimationFrame(sendLoop)
-    ctx.onDispose?.(() => cancelAnimationFrame(sendRaf))
     ctx.register({ id: 'bar', area: 'composer.top', order: 0, render: () => jsx(VoiceBar, {}) })
 
     // ── settings page: Settings → Plugins → Better Voice ──
@@ -2018,12 +2022,20 @@ export default {
       justInserted = []
       clearTimeout(drainTimer)
       clearInterval(ticker)
+      cancelAnimationFrame(sendRaf)
+      sendRaf = 0
       if (hold) clearTimeout(hold.timer)
       hold = null
       micG = null
       capturing = false
       swallow = null
       closeMic()
+      try {
+        beepCtx?.close?.()
+      } catch {
+        /* ignore */
+      }
+      beepCtx = null
       clearLevel()
       delete root.dataset.lw
       root.style.removeProperty('--lw-level')
@@ -2031,6 +2043,8 @@ export default {
       document.querySelectorAll('[data-lw-mic]').forEach(b => b.removeAttribute('data-lw-mic'))
       subs.clear()
       restoring.clear()
+      S.healthy = false
+      S.serverOff = false
       S.recording = null
       S.takes = []
       S.failed = []
