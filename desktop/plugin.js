@@ -212,13 +212,13 @@ export default {
     style.dataset.plugin = ID
     style.textContent = `
       html[data-lw="recording"] button[data-lw-mic]{
-        color:var(--color-primary,#ef4444) !important;
-        background-image:radial-gradient(circle at center,color-mix(in srgb,var(--color-primary,#ef4444) 28%,transparent) 0,color-mix(in srgb,var(--color-primary,#ef4444) 28%,transparent) calc(14% + var(--lw-level,0) * 70%),transparent calc(14% + var(--lw-level,0) * 70% + 1px)) !important;
+        color:#ef4444 !important;
+        background-image:radial-gradient(circle at center,rgba(239,68,68,.28) 0,rgba(239,68,68,.28) calc(14% + var(--lw-level,0) * 70%),transparent calc(14% + var(--lw-level,0) * 70% + 1px)) !important;
         overflow:hidden !important;
         box-shadow:none !important;
         transition:background-image 70ms linear;
       }
-      .lw-ic{background-image:radial-gradient(circle at center,color-mix(in srgb,var(--color-primary,#ef4444) 55%,transparent) 0,color-mix(in srgb,var(--color-primary,#ef4444) 55%,transparent) calc(15% + var(--lw-level,0) * 70%),transparent calc(15% + var(--lw-level,0) * 70% + 1px));overflow:hidden}
+      .lw-ic{background-image:radial-gradient(circle at center,rgba(239,68,68,.55) 0,rgba(239,68,68,.55) calc(15% + var(--lw-level,0) * 70%),transparent calc(15% + var(--lw-level,0) * 70% + 1px));overflow:hidden}
       @media (prefers-reduced-motion:reduce){
         html[data-lw="recording"] button[data-lw-mic]{transition:none}
       }
@@ -1612,14 +1612,14 @@ export default {
         willSend.has(t.id) ? jsx('span', { key: 'q', className: 'lw-tag mt-0.5 shrink-0 text-primary', children: 'Queued send' }) : null
       const bar = rows.length
         ? jsx('div', {
-            className: 'lw-rows flex flex-col gap-1.5',
+            className: 'lw-rows flex flex-col gap-2 pr-10 pb-1.5',
             children: rows.map(t => {
               const rec = t.state === 'recording'
               return jsxs('div', {
                 key: t.id,
                 role: 'status',
                 'aria-live': 'polite',
-                className: 'lw-row flex items-start gap-2 rounded-xl border border-border/55 bg-muted/55 px-2.5 py-1.5 text-xs text-muted-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.35)] backdrop-blur-sm',
+                className: 'lw-row flex items-start gap-2 rounded-xl border border-border/55 bg-muted/55 px-3 py-2 text-xs text-muted-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.35)] backdrop-blur-sm',
                 children: [
                   jsx('div', {
                     key: 'i',
@@ -1671,7 +1671,7 @@ export default {
               key: 'send-' + cd.key,
               role: 'status',
               'aria-live': 'polite',
-              className: 'lw-row flex items-center gap-2 rounded-xl border border-border/55 bg-muted/55 px-2.5 py-1.5 text-xs text-muted-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.35)] backdrop-blur-sm',
+              className: 'lw-row mr-10 mb-2 flex items-center gap-2 rounded-xl border border-border/55 bg-muted/55 px-3 py-2 text-xs text-muted-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.35)] backdrop-blur-sm',
               children: [
                 jsxs('svg', {
                   key: 'r',
@@ -1710,7 +1710,7 @@ export default {
           ? jsx('div', {
               key: 'off',
               role: 'status',
-              className: 'lw-row flex items-start gap-2 rounded-xl border border-border/55 bg-muted/55 px-2.5 py-1.5 text-xs text-muted-foreground',
+              className: 'lw-row mr-10 mb-2 flex items-start gap-2 rounded-xl border border-border/55 bg-muted/55 px-3 py-2 text-xs text-muted-foreground',
               children: 'Better Voice is turned off on the Hermes server (an update can do this). Run: hermes plugins enable better-voice'
             })
           : null
