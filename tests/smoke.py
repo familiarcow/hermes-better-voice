@@ -15,6 +15,9 @@ ok = True
 def check(name, cond, extra=''):
     global ok; ok &= bool(cond); print(('PASS' if cond else 'FAIL'), name, extra)
 
+# a pinned python_dependencies entry can make a Hermes update fail its env build and silently disable the plugin
+check('plugin.yaml declares no python_dependencies', 'python_dependencies' not in open(P + '/plugin.yaml').read())
+
 print(c.get(B + '/health').json())
 
 def run_take(tid, pace=True, kill_at=None):

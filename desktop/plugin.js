@@ -147,7 +147,7 @@ const targetOf = el => el?.closest?.(COMPOSER)?.dataset?.composerTarget || 'main
 const fmt = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`
 
 // ── shared store (one source of truth for the gestures, the queue, and every composer's bar) ──
-const S = { healthy: false, recording: null, takes: [], failed: [], tick: 0 }
+const S = { healthy: false, serverOff: false, recording: null, takes: [], failed: [], tick: 0 }
 const subs = new Set()
 const notify = () => {
   S.tick++
@@ -212,13 +212,13 @@ export default {
     style.dataset.plugin = ID
     style.textContent = `
       html[data-lw="recording"] button[data-lw-mic]{
-        color:#ef4444 !important;
-        background-image:radial-gradient(circle at center,rgba(239,68,68,.28) 0,rgba(239,68,68,.28) calc(14% + var(--lw-level,0) * 70%),transparent calc(14% + var(--lw-level,0) * 70% + 1px)) !important;
+        color:var(--color-primary,#ef4444) !important;
+        background-image:radial-gradient(circle at center,color-mix(in srgb,var(--color-primary,#ef4444) 28%,transparent) 0,color-mix(in srgb,var(--color-primary,#ef4444) 28%,transparent) calc(14% + var(--lw-level,0) * 70%),transparent calc(14% + var(--lw-level,0) * 70% + 1px)) !important;
         overflow:hidden !important;
         box-shadow:none !important;
         transition:background-image 70ms linear;
       }
-      .lw-ic{background-image:radial-gradient(circle at center,rgba(239,68,68,.55) 0,rgba(239,68,68,.55) calc(15% + var(--lw-level,0) * 70%),transparent calc(15% + var(--lw-level,0) * 70% + 1px));overflow:hidden}
+      .lw-ic{background-image:radial-gradient(circle at center,color-mix(in srgb,var(--color-primary,#ef4444) 55%,transparent) 0,color-mix(in srgb,var(--color-primary,#ef4444) 55%,transparent) calc(15% + var(--lw-level,0) * 70%),transparent calc(15% + var(--lw-level,0) * 70% + 1px));overflow:hidden}
       @media (prefers-reduced-motion:reduce){
         html[data-lw="recording"] button[data-lw-mic]{transition:none}
       }
@@ -1312,12 +1312,14 @@ export default {
       try {
         const r = await api('/health')
         S.healthy = !!r?.ok
+        S.serverOff = false
         healthFails = S.healthy ? 0 : healthFails + 1
         if (S.healthy && !orphansChecked) {
           orphansChecked = true
           announceOrphans()
         }
-      } catch {
+      } catch (err) {
+        S.serverOff = /404|not found/i.test(String((err && err.message) || err)) // route gone: Hermes switched the plugin off
         healthFails++
         if (healthFails >= 2) S.healthy = false
       }
@@ -1703,7 +1705,16 @@ export default {
             })
           })
         : []
-      return jsx('div', { ref, 'data-lw-bar': '', style: { display: 'contents' }, children: [bar, ...sendRows] })
+      const offRow =
+        target && S.serverOff && !S.healthy
+          ? jsx('div', {
+              key: 'off',
+              role: 'status',
+              className: 'lw-row flex items-start gap-2 rounded-xl border border-border/55 bg-muted/55 px-2.5 py-1.5 text-xs text-muted-foreground',
+              children: 'Better Voice is turned off on the Hermes server (an update can do this). Run: hermes plugins enable better-voice'
+            })
+          : null
+      return jsx('div', { ref, 'data-lw-bar': '', style: { display: 'contents' }, children: [offRow, bar, ...sendRows] })
     }
     let sendRaf = 0
     const sendLoop = () => {
