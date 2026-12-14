@@ -1080,7 +1080,10 @@ export default {
     }
 
     // ── insert at the caret / replace the highlighted text ──
-    const composerBox = target => document.querySelector(`[data-composer-target="${CSS.escape(target || '')}"] [contenteditable="true"]`) || document.querySelector(`${COMPOSER} [contenteditable="true"]`)
+    const composerBox = target =>
+      target
+        ? document.querySelector(`[data-composer-target="${CSS.escape(target)}"] [contenteditable="true"]`)
+        : document.querySelector(`${COMPOSER} [contenteditable="true"]`)
     // remember where the caret / highlight was when recording started (as text offsets, so re-renders can't invalidate it)
     let lastSel = null // { target, sel, at }: the last caret/highlight seen inside a composer
     const readSel = target => {
@@ -1150,6 +1153,7 @@ export default {
       const sel = t.sel
       if (!sel) return false
       try {
+        if (!surfaceShowsChat(t.target, t.addr, t.stored)) return false
         const box = composerBox(t.target)
         if (!box) return false
         const full = box.textContent || ''
