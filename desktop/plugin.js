@@ -515,11 +515,13 @@ export default {
     let ticker = 0
     let starting = null // pending start (mic opening)
     let stopWanted = false
+    let discardWanted = false // Escape pressed while the mic was still warming up
 
     const startTake = async (target, hold) => {
       if (!S.healthy || S.recording || starting) return false
       starting = true
       stopWanted = false
+      discardWanted = false
       let m
       try {
         m = await ensureMic()
@@ -530,6 +532,10 @@ export default {
       }
       starting = null
       if (S.recording) return false
+      if (discardWanted) {
+        discardWanted = false
+        return false
+      }
       const t = newTake(target)
       t.hold = hold
       t.sel = captureSel(target)
@@ -992,6 +998,25 @@ export default {
       }
     }
 
+    // Escape: a clean exit. Whatever is recording or transcribing for this composer is thrown away: nothing is
+    // transcribed, nothing is inserted, no undo. Returns true if there was anything to discard.
+    const discardTakes = target => {
+      const mine = S.takes.filter(t => t.target === target && (t.state === 'recording' || t.state === 'processing'))
+      if (!mine.length && !(starting && !S.recording)) return false
+      if (starting && !S.recording) discardWanted = true // the mic is still warming up: drop the take the moment it exists
+      for (const t of mine) {
+        if (t === S.recording) stopTake('discard')
+        t.aborted = true
+        t.state = 'cancelled'
+        t.outcome = 'dropped'
+        dropRemote(t)
+        S.takes = S.takes.filter(x => x !== t)
+      }
+      settleSends()
+      notify()
+      return true
+    }
+
     // Enter (no modifiers) while a take for this composer is pending → queue the send; Escape unqueues
     const consume = e => {
       e.preventDefault()
@@ -1017,6 +1042,8 @@ export default {
         } else if (countdowns.has(key)) {
           consume(e)
           cancelCountdown(key, 'Auto-send cancelled; text left in composer')
+        } else if (discardTakes(target)) {
+          consume(e)
         }
         return
       }
@@ -1936,7 +1963,7 @@ export default {
           jsx(ListRow, {
             key: 'enter',
             title: 'Enter while transcribing',
-            description: 'Always on: Enter during a take sends once it lands; Escape or the toast\'s Cancel unqueues.'
+            description: 'Always on: Enter during a take sends once it lands. Escape unqueues the send; press it again to throw the dictation away.'
           })
         ]
       })
