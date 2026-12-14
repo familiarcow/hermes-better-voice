@@ -906,10 +906,8 @@ export default {
       }
     }
 
-    const queueToastId = key => `lw-q-${key}`
-    const unqueue = (key, msg) => {
+    const unqueue = key => {
       if (!queues.delete(key)) return
-      if (msg) toast(msg, 'info', { id: queueToastId(key), durationMs: 4000 })
       notify()
     }
     const DEAD = new Set(['cancelled', 'failed', 'empty'])
@@ -917,22 +915,20 @@ export default {
       for (const [key, q] of [...queues]) {
         const c = q.carrier
         if (c.outcome === 'dropped' || DEAD.has(c.state)) {
-          unqueue(key, 'Send cancelled')
+          unqueue(key)
           continue
         }
         if (pendingFor(q.target, q.addr).length) continue // later takes for this composer still landing
         if (c.outcome !== 'inserted') {
-          unqueue(key, 'Send cancelled')
+          unqueue(key)
           continue
         }
         queues.delete(key)
-        toast('Sending dictated message', 'info', { id: queueToastId(key), durationMs: 2000 })
         notify()
         sendNow(q.target, q.addr, c.stored)
       }
     }
 
-    const cdToastId = key => `lw-send-${key}`
     let sendRaf = 0
     const sendLoop = () => {
       sendRaf = 0
@@ -943,18 +939,16 @@ export default {
     const ensureSendLoop = () => {
       if (!sendRaf && countdowns.size && !disposed) sendRaf = requestAnimationFrame(sendLoop)
     }
-    // msg: replacement toast text; null = let the countdown toast expire on its own (≤ 1.6 s)
-    const cancelCountdown = (key, msg) => {
+    const cancelCountdown = key => {
       const cd = countdowns.get(key)
       if (!cd) return false
       countdowns.delete(key)
       cd.stop?.()
       notify()
-      if (msg) toast(msg, 'info', { id: cdToastId(key), durationMs: 3000 })
       return true
     }
-    const cancelAllCountdowns = msg => {
-      for (const key of [...countdowns.keys()]) cancelCountdown(key, msg)
+    const cancelAllCountdowns = () => {
+      for (const key of [...countdowns.keys()]) cancelCountdown(key)
     }
     const startCountdown = (target, addr, stored) => {
       const key = sendKey(target, addr)
@@ -963,10 +957,6 @@ export default {
       const cd = { key, target, addr, stored, left: P().autoSendDelaySec, stop: null, tick: Date.now() }
       countdowns.set(key, cd)
       ensureSendLoop()
-      const cancelAction = {
-        label: 'Cancel',
-        onClick: () => cancelCountdown(key, 'Auto-send cancelled; text left in composer')
-      }
       notify()
       const step = () => {
         cd.stop = null
@@ -974,7 +964,6 @@ export default {
         if (cd.left <= 0) {
           if (S.recording || starting) {
             // recording in another chat: hold the send until the user stops
-            toast('Queued send: sends when you stop recording', 'info', { id: cdToastId(key), durationMs: 1600, action: cancelAction })
             cd.stop = ctx.setTimeout(step, 500)
             return
           }
@@ -1054,10 +1043,10 @@ export default {
       if (e.key === 'Escape') {
         if (queues.has(key)) {
           consume(e)
-          unqueue(key, 'Queued send cancelled')
+          unqueue(key)
         } else if (countdowns.has(key)) {
           consume(e)
-          cancelCountdown(key, 'Auto-send cancelled; text left in composer')
+          cancelCountdown(key)
         } else if (discardTakes(target)) {
           consume(e)
         }
@@ -1066,7 +1055,7 @@ export default {
       if (queues.has(key)) return consume(e) // already queued: Enter again does nothing extra
       const pend = pendingFor(target, addr)
       if (!pend.length) {
-        cancelCountdown(key, null) // the user is sending by hand: the auto-send countdown is moot
+        cancelCountdown(key) // the user is sending by hand: the auto-send countdown is moot
         return
       }
       consume(e)
@@ -1778,7 +1767,7 @@ export default {
       applyHideVoice()
       // a not-yet-started hold of the old trigger is dropped; a started one still ends on its own key/button
       if (!sameTrigger(prev.trigger, next.trigger)) disarmHold()
-      if (prev.autoSend && !next.autoSend) cancelAllCountdowns('Auto-send turned off; text left in composer')
+      if (prev.autoSend && !next.autoSend) cancelAllCountdowns()
       if (next.autoSendDelaySec < prev.autoSendDelaySec)
         for (const cd of countdowns.values()) cd.left = Math.min(cd.left, next.autoSendDelaySec)
       notify() // re-render rows (live preview)
