@@ -21,7 +21,8 @@ import sys
 from pathlib import Path
 
 MOONSHINE_PIN = 'moonshine-voice==0.1.6'
-HUB_PIN = 'huggingface_hub>=0.24'
+LIVE_HELPER_PINS = ('requests==2.34.2', 'tqdm==4.70.1', 'filelock==4.2.6')
+HUB_PIN = 'huggingface_hub>=0.24,<2'
 FINAL_MODELS = {
     'large-v3-turbo': 'mobiuslabsgmbh/faster-whisper-large-v3-turbo',
     'small.en': 'Systran/faster-whisper-small.en',
@@ -73,11 +74,22 @@ def have_live(arch):
     return d.is_dir() and any(d.rglob('encoder.ort'))
 
 
+def have_faster_whisper():
+    try:
+        import importlib.util
+        if importlib.util.find_spec('faster_whisper') is not None:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def check():
     py = RT / 'venv' / 'bin' / 'python'
     print(f'runtime dir: {RT}')
     print(f'  moonshine venv:      {"yes" if py.exists() else "no"}')
     print(f'  worker.py:           {"yes" if (RT / "worker.py").exists() else "no"}')
+    print(f'  faster-whisper:      {"yes" if have_faster_whisper() else "not in this python (needed in Hermes env)"}')
     for a in ('small', 'medium'):
         print(f'  live model {a:<7}:    {"yes" if have_live(a) else "no"}')
     for name, repo in FINAL_MODELS.items():
@@ -94,7 +106,7 @@ def setup_live(arch):
         print('Creating the Moonshine virtualenv...')
         run(find_python(), '-m', 'venv', RT / 'venv')
     print('Installing', MOONSHINE_PIN)
-    run(py, '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', MOONSHINE_PIN, 'requests', 'tqdm', 'filelock')  # the last three are needed by Moonshine's model downloader
+    run(py, '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', MOONSHINE_PIN, *LIVE_HELPER_PINS)  # helpers needed by Moonshine's model downloader
     link = RT / 'worker.py'
     if link.exists() or link.is_symlink():
         link.unlink()
@@ -114,10 +126,13 @@ def setup_final(name):
     print(f'Downloading final model {name} ({repo})...')
     tmp = HOME / 'better-voice-setup-venv'
     py = tmp / 'bin' / 'python'
-    if not py.exists():
-        run(find_python(), '-m', 'venv', tmp)
-    run(py, '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', HUB_PIN)
-    run(py, '-I', '-c', 'import sys;from huggingface_hub import snapshot_download as s;s(sys.argv[1])', repo)
+    try:
+        if not py.exists():
+            run(find_python(), '-m', 'venv', tmp)
+        run(py, '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', HUB_PIN)
+        run(py, '-I', '-c', 'import sys;from huggingface_hub import snapshot_download as s;s(sys.argv[1])', repo)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main():
