@@ -49,7 +49,7 @@ async def _file_bytes(request, limit):
     f = form.get('file')
     if f is None or not hasattr(f, 'read'):
         return None
-    data = await f.read()
+    data = await f.read(limit + 1)
     return data if len(data) <= limit else None
 
 
@@ -77,6 +77,10 @@ async def create_take(request: Request):
 
 @router.post('/takes/{take_id}/audio')
 async def audio(take_id: str, request: Request, offset: int = 0):
+    if not _safe_id(take_id):
+        return _bad('bad_take_id')
+    if offset < 0:
+        return _bad('bad_offset')
     t = _engine().get(take_id)
     if t is None:
         return _bad('unknown_take', 404)
@@ -97,6 +101,8 @@ async def audio(take_id: str, request: Request, offset: int = 0):
 
 @router.post('/takes/{take_id}/end')
 async def end(take_id: str, request: Request):
+    if not _safe_id(take_id):
+        return _bad('bad_take_id')
     t = _engine().get(take_id)
     if t is None:
         return _bad('unknown_take', 404)
@@ -110,6 +116,8 @@ async def end(take_id: str, request: Request):
 
 @router.get('/takes/{take_id}')
 async def get_take(take_id: str):
+    if not _safe_id(take_id):
+        return _bad('bad_take_id')
     t = _engine().get(take_id)
     if t is None:
         return _bad('unknown_take', 404)
@@ -118,12 +126,16 @@ async def get_take(take_id: str):
 
 @router.post('/takes/{take_id}/ack')
 async def ack(take_id: str):
+    if not _safe_id(take_id):
+        return _bad('bad_take_id')
     _engine().forget(take_id)
     return {'ok': True}
 
 
 @router.delete('/takes/{take_id}')
 async def cancel(take_id: str):
+    if not _safe_id(take_id):
+        return _bad('bad_take_id')
     t = _engine().get(take_id)
     if t is None:
         return {'ok': True}
