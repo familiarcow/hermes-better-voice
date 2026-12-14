@@ -26,6 +26,7 @@ from pathlib import Path
 
 VERSION = '0.2.0'
 MAX_TAKE_BYTES = 600 * 32000          # 600 s of 16 kHz s16le
+MAX_TAKES = 64                        # cap on concurrent/unacked takes in memory
 LIVE_IDLE_S = 20                      # recording take with no audio this long -> detach worker
 AUTO_END_S = 60                       # ...and after this long with no audio (client quit/slept) -> end + transcribe, so restore can find it
 RESULT_TTL_S = 21600                  # unacked finished results kept this long (6 h: orphan recovery window)
@@ -349,6 +350,7 @@ class Take:
         with self.lock:
             was = self.state
             self.state = 'cancelled'
+            self.pcm.clear()
             w, self.worker = self.worker, None
         if w is not None:
             self.e.pool.drop(w)  # mid-stream worker: restart cleanly rather than reuse
@@ -505,6 +507,8 @@ class Turbo:
                     take.error = err
                     take.state = 'error'
             finally:
+                with take.lock:
+                    take.pcm.clear()
                 take.done.set()
 
 
@@ -533,6 +537,10 @@ class Engine:
     def spool_dir(self):
         d = _rt() / 'spool'
         d.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
         return d
 
     def spool(self, take):
@@ -585,6 +593,14 @@ class Engine:
         with self.lock:
             t = self.takes.get(tid)
             if t is None:
+                if len(self.takes) >= MAX_TAKES:
+                    now = time.monotonic()
+                    stale = [k for k, v in self.takes.items()
+                             if v.state in ('done', 'error', 'cancelled') and now - v.created > RESULT_TTL_S]
+                    for k in stale:
+                        self.takes.pop(k, None)
+                    if len(self.takes) >= MAX_TAKES:
+                        raise RuntimeError('too_many_takes')
                 t = Take(self, tid, client_id=client_id, language=language, prompt=prompt)
                 self.takes[tid] = t
         return t

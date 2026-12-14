@@ -71,7 +71,12 @@ async def create_take(request: Request):
     if b.get('sample_rate', 16000) != 16000:
         return _bad('sample_rate_must_be_16000')
     lang = b.get('language')
-    t = _engine().create(tid, client_id=str(b.get('client_id') or '')[:64], language=lang if isinstance(lang, str) else None)
+    try:
+        t = _engine().create(tid, client_id=str(b.get('client_id') or '')[:64], language=lang if isinstance(lang, str) else None)
+    except RuntimeError as ex:
+        if str(ex) == 'too_many_takes':
+            return _bad('too_many_takes', 429)
+        raise
     return {'take_id': t.id, 'live': t.live, 'state': t.state}
 
 
@@ -167,7 +172,12 @@ async def recover(request: Request, take_id: str = '', client_id: str = ''):
     t = eng.get(take_id)
     if t is not None and t.state in ('queued', 'finalizing', 'done'):
         return t.info()
-    t = eng.create(take_id, client_id=client_id[:64])
+    try:
+        t = eng.create(take_id, client_id=client_id[:64])
+    except RuntimeError as ex:
+        if str(ex) == 'too_many_takes':
+            return _bad('too_many_takes', 429)
+        raise
     t.live = False
     t.pcm = bytearray(pcm)
     await asyncio.to_thread(t.end)
