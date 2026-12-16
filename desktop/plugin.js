@@ -19,6 +19,8 @@
  *  - Results that finished while the app was closed are offered via ⌘K → "Better Voice: restore recent dictations".
  *  - Only sends a message when you press Enter during a take, or with auto-send on. Replaces hold-to-talk +
  *    voice-hud (remove those; they would conflict).
+ *  - Animations (Settings → Text, on by default; off under prefers-reduced-motion): new live words fade in from the
+ *    accent, landed text glows briefly in the composer (CSS Custom Highlight API: no DOM change), rows slide in/out.
  *  - If the backend is unreachable, this plugin stops intercepting and the stock mic works as usual.
  *  - Optional (macOS, off by default): lower other audio while dictating, to a % of the current volume. Same computer:
  *    the plugin's /duck routes; gateway elsewhere: a 127.0.0.1 helper set up from Settings (see createDucker).
@@ -57,7 +59,8 @@ const DEFAULTS = {
   trigger2: null, // optional second trigger, same shape; never equal to `trigger`
   sendAttachments: true, // click the composer's own Send button so attachments go too
   duckOthers: false, // macOS: lower other audio while dictating
-  duckLevelPct: 25 // 0-50 in steps of 5: % OF THE CURRENT volume (relative, never louder)
+  duckLevelPct: 25, // 0-50 in steps of 5: % OF THE CURRENT volume (relative, never louder)
+  animations: true // live words fade in from the accent; landed text glows briefly (off under prefers-reduced-motion)
 }
 const HOLD_CHOICES = [150, 250, 400]
 
@@ -69,6 +72,8 @@ const BEEP_SOUNDS = {
   marimba: { label: 'Marimba', start: [{ type: 'sine', f0: 523, f1: 523, sweep: 0.01, vol: 0.09, atk: 0.002, dur: 0.16, sat: 0, at: 0 }, { type: 'sine', f0: 659, f1: 659, sweep: 0.01, vol: 0.09, atk: 0.002, dur: 0.2, sat: 0, at: 0.08 }], stop: [{ type: 'sine', f0: 659, f1: 659, sweep: 0.01, vol: 0.09, atk: 0.002, dur: 0.16, sat: 0, at: 0 }, { type: 'sine', f0: 523, f1: 523, sweep: 0.01, vol: 0.09, atk: 0.002, dur: 0.2, sat: 0, at: 0.08 }] },
 }
 const DELAY_CHOICES = [0, 1, 2, 3, 5, 10]
+const LAND_STEPS = 10 // landed-text highlight: colour steps over LAND_MS
+const LAND_MS = 800
 
 // ── hold-to-talk trigger: only keys/buttons that never type text ──
 const MOD_CODES = ['ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight']
@@ -148,8 +153,48 @@ const sanitize = raw => {
     trigger2: sanitizeTrigger2(r.trigger2, trigger),
     sendAttachments: bool('sendAttachments', DEFAULTS.sendAttachments),
     duckOthers: bool('duckOthers', DEFAULTS.duckOthers),
-    duckLevelPct: DUCK_LEVELS.includes(Number(r.duckLevelPct)) ? Number(r.duckLevelPct) : DEFAULTS.duckLevelPct
+    duckLevelPct: DUCK_LEVELS.includes(Number(r.duckLevelPct)) ? Number(r.duckLevelPct) : DEFAULTS.duckLevelPct,
+    animations: bool('animations', DEFAULTS.animations)
   }
+}
+
+// ── text animations: pure helpers (tests/anim.mjs) ──
+// Live preview words keep a stable key while they stay the same, so React keeps their element and the CSS fade-in
+// runs once per word. From the first word that differs, every word gets a fresh key (= a new element = it fades in).
+// prev: { words, keys, next } from the last call (or null). Returns the same shape plus `fresh`: index of the
+// first new word (words.length when nothing changed).
+export function previewWords(prev, text) {
+  const words = String(text || '').split(/\s+/).filter(Boolean)
+  const p = prev || { words: [], keys: [], next: 0 }
+  let i = 0
+  while (i < words.length && i < p.words.length && words[i] === p.words[i]) i++
+  let next = p.next
+  const keys = p.keys.slice(0, i)
+  for (let k = i; k < words.length; k++) keys.push(next++)
+  return { words, keys, next, fresh: i }
+}
+// The span a single insert added: text offsets [start, end) in `after`, trimmed of surrounding whitespace, or
+// null when nothing visible was added. `at` = { start, length } when the caller knows exactly what it typed where
+// (insert at the caret / replace a highlight); otherwise the common prefix/suffix of before/after decides.
+export function insertedSpan(before, after, at) {
+  before = String(before || '')
+  after = String(after || '')
+  let start
+  let end
+  if (at && Number.isInteger(at.start) && Number.isInteger(at.length) && at.start >= 0 && at.start + at.length <= after.length) {
+    start = at.start
+    end = at.start + at.length
+  } else {
+    let p = 0
+    while (p < before.length && p < after.length && before[p] === after[p]) p++
+    let s = 0
+    while (s < before.length - p && s < after.length - p && before[before.length - 1 - s] === after[after.length - 1 - s]) s++
+    start = p
+    end = after.length - s
+  }
+  while (start < end && /\s/.test(after[start])) start++
+  while (end > start && /\s/.test(after[end - 1])) end--
+  return end > start ? [start, end] : null
 }
 const SEND_RETRY_MS = 10_000
 const PENDING = new Set(['recording', 'processing', 'ready', 'inserting'])
@@ -537,10 +582,40 @@ export default {
       .lw-acc{color:var(--ui-accent,var(--color-primary))}
       .lw-acc-bg{background:var(--ui-accent,var(--color-primary))}
       .lw-tag{border-radius:9999px;padding:0 .4rem;font-size:.625rem;line-height:1rem;font-weight:600;background:color-mix(in srgb,currentColor 14%,transparent)}
+      /* Text animations (Settings → Text → Animations). Only opacity/transform/colour/a 1.5px blur, all short.
+         Live words: each NEW word arrives in the accent, slightly blurred and transparent, and settles into the row's
+         own text colour (no 'to' keyframe = it ends on the normal colour). Words already shown keep their element,
+         so they never replay. */
+      .lw-w{animation:lw-word-in .3s cubic-bezier(.2,.7,.2,1) backwards}
+      @keyframes lw-word-in{from{color:var(--ui-accent,var(--color-primary));opacity:0;filter:blur(1.5px)}
+        45%{color:var(--ui-accent,var(--color-primary));opacity:1;filter:blur(0)}}
+      /* dictation rows slide in/out; a finished row fades while its text lands in the composer */
+      .lw-rw{animation:lw-row-in .15s ease-out}
+      .lw-rw.lw-out{animation:lw-row-out .15s ease-in forwards;pointer-events:none}
+      @keyframes lw-row-in{from{opacity:0;transform:translateY(4px)}}
+      @keyframes lw-row-out{to{opacity:0;transform:translateY(-3px)}}
+      /* landed text in the composer: CSS Custom Highlight API steps (no DOM change, undo/caret untouched),
+         accent -> normal over ~800 ms; the step names are lw-land-0 (strongest) .. lw-land-${LAND_STEPS - 1} */
+      ${Array.from({ length: LAND_STEPS }, (_, k) => {
+        const f = 1 - k / LAND_STEPS
+        return `::highlight(lw-land-${k}){color:color-mix(in srgb,var(--ui-accent,var(--color-primary)) ${Math.round(85 * f)}%,currentColor);background-color:color-mix(in srgb,var(--ui-accent,var(--color-primary)) ${Math.round(16 * f)}%,transparent)}`
+      }).join('\n      ')}
+      html[data-lw-anim="off"] .lw-w,html[data-lw-anim="off"] .lw-rw{animation:none}
+      @media (prefers-reduced-motion:reduce){.lw-w,.lw-rw{animation:none}}
     `
     document.head.appendChild(style)
     const applyHideVoice = () => root.toggleAttribute('data-lw-hide-voice', !!P().hideVoiceModeButton)
     applyHideVoice()
+    const applyAnim = () => (P().animations ? root.removeAttribute('data-lw-anim') : root.setAttribute('data-lw-anim', 'off'))
+    applyAnim()
+    const reducedMotion = () => {
+      try {
+        return window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      } catch {
+        return false
+      }
+    }
+    const animOn = () => P().animations && !reducedMotion()
 
     // tag the real mic button(s) so CSS never touches look-alike buttons (e.g. the scroll rail)
     let levelStale = false // set when tagging changed: the meter re-reads its element list on its next frame
@@ -1671,6 +1746,7 @@ export default {
         s.removeAllRanges()
         s.addRange(r)
         if (!document.execCommand('insertText', false, text)) return false
+        t.landAt = { start: sel.start, length: text.length }
         t.edited = replacing
         return true
       } catch {
@@ -1678,16 +1754,79 @@ export default {
       }
     }
 
+    // ── landed text: a brief accent glow that fades to the normal colour ──
+    // CSS Custom Highlight API (Hermes's own chat text effects use it too, overlay/text-effect.ts): a Range over the
+    // inserted text is moved through LAND_STEPS named highlights, strongest first. Nothing in the editor's DOM
+    // changes, so undo, the caret and the draft are untouched; if the editor re-renders, the live Range collapses
+    // and the glow simply ends early.
+    const canHighlight = () => typeof CSS !== 'undefined' && !!CSS.highlights && typeof Highlight === 'function'
+    const landings = new Set()
+    const landName = k => `lw-land-${k}`
+    const landDrop = (k, r) => {
+      const h = CSS.highlights.get(landName(k))
+      if (!h) return
+      h.delete(r)
+      if (!h.size) CSS.highlights.delete(landName(k))
+    }
+    const clearLanding = () => {
+      for (const L of landings) cancelAnimationFrame(L.raf)
+      landings.clear()
+      if (!canHighlight()) return
+      for (let k = 0; k < LAND_STEPS; k++) CSS.highlights.delete(landName(k))
+    }
+    const glow = r => {
+      const L = { k: -1, raf: 0 }
+      let t0 = 0
+      const step = now => {
+        if (!t0) t0 = now
+        const p = (now - t0) / LAND_MS
+        const k = Math.floor(p * p * LAND_STEPS) // ease-in: holds the accent a moment, then settles faster
+        if (k !== L.k) {
+          if (L.k >= 0) landDrop(L.k, r)
+          if (k >= LAND_STEPS || disposed) return landings.delete(L)
+          let h = CSS.highlights.get(landName(k))
+          if (!h) CSS.highlights.set(landName(k), (h = new Highlight()))
+          h.add(r)
+          L.k = k
+        }
+        L.raf = requestAnimationFrame(step)
+      }
+      landings.add(L)
+      L.raf = requestAnimationFrame(step)
+    }
+    // before: the editor's text just before the insert; at: { start, length } when we typed it ourselves
+    const land = (target, before, at) =>
+      requestAnimationFrame(() => {
+        try {
+          if (disposed) return
+          const box = composerBox(target)
+          if (!box) return
+          const span = insertedSpan(before, box.textContent || '', at)
+          const r = span && rangeAt(box, span[0], span[1])
+          if (r) glow(r)
+        } catch {
+          /* purely cosmetic */
+        }
+      })
+
     // ── ordered insertion ──
     let draining = false
     let drainTimer = 0
     const insert = async t => {
       let ok = false
+      let before = null // editor text before the insert, for the landing glow
+      try {
+        if (animOn() && canHighlight()) before = composerBox(t.target)?.textContent ?? null
+      } catch {
+        before = null
+      }
+      t.landAt = null
       try {
         ok = placeAtSelection(t) || (await host.composer.insertText(t.addr, t.text, { mode: P().insertStyle }))
       } catch {
         ok = false
       }
+      if (ok && before !== null) land(t.target, before, t.landAt)
       if (ok) {
         t.state = 'inserted'
         t.outcome = 'inserted'
@@ -2126,9 +2265,30 @@ export default {
         children: jsx('path', { d: 'M6 6l12 12M18 6L6 18' })
       })
     }
+    // live words as spans with stable keys (see previewWords): only words that are new since the last partial mount,
+    // so only they play the fade-in; a batch of new words ripples in left to right (35 ms apart, capped)
+    const previewSpans = t => {
+      if (t.pvText !== t.partial) {
+        const pv = previewWords(t.pv, t.partial)
+        const delays = new Map()
+        pv.keys.forEach((k, i) => delays.set(k, i < pv.fresh ? (t.pv?.delays.get(k) ?? 0) : Math.min(200, (i - pv.fresh) * 35)))
+        t.pv = { ...pv, delays }
+        t.pvText = t.partial
+      }
+      const { words, keys, delays } = t.pv
+      return words.map((w, i) =>
+        jsx('span', {
+          className: 'lw-w',
+          style: delays.get(keys[i]) ? { animationDelay: `${delays.get(keys[i])}ms` } : undefined,
+          children: i < words.length - 1 ? w + ' ' : w
+        }, keys[i])
+      )
+    }
     function VoiceBar() {
       const [, set] = useState(0)
       const ref = useRef(null)
+      const shown = useRef(new Map()) // take id -> { el, seq }: rows on screen last render
+      const gone = useRef(new Map()) // rows that just finished, fading out (~150 ms) while their text lands
       const [target, setTarget] = useState(null)
       useEffect(() => {
         subs.add(set)
@@ -2150,12 +2310,9 @@ export default {
       const preview = P().livePreview
       const sendTag = t =>
         willSend.has(t.id) ? jsx('span', { key: 'q', className: 'lw-tag lw-acc mt-0.5 shrink-0', children: 'Queued send' }) : null
-      const bar = rows.length
-        ? jsx('div', {
-            className: 'lw-rows flex flex-col gap-2 pr-10 pb-1.5',
-            children: rows.map(t => {
+      const rowEls = rows.map(t => {
               const rec = t.state === 'recording'
-              return jsxs('div', {
+              const row = jsxs('div', {
                 key: t.id,
                 role: 'status',
                 'aria-live': 'polite',
@@ -2182,7 +2339,7 @@ export default {
                   jsx('span', {
                     key: 'x',
                     className: (rec ? 'font-medium text-foreground/85' : 'text-foreground/60') + ' lw-txt mt-0.5 min-w-0 flex-1 whitespace-normal break-words',
-                    children: (preview && t.partial) || (rec ? 'Dictating' : '')
+                    children: preview && t.partial ? previewSpans(t) : rec ? 'Dictating' : ''
                   }),
                   jsx('span', {
                     key: 'm',
@@ -2212,7 +2369,30 @@ export default {
                   })
                 ]
               })
+              // every row sits in a wrapper that only animates: in on mount, out (lw-out) once the take is done
+              return { id: t.id, seq: t.seq, el: jsx('div', { className: 'lw-rw', children: row }, t.id) }
             })
+      // rows that left since the last render stay ~150 ms as a fading copy (same element, so nothing remounts)
+      const now = new Set(rowEls.map(r => r.id))
+      for (const [id, r] of shown.current) {
+        if (now.has(id) || gone.current.has(id) || !animOn()) continue
+        gone.current.set(id, {
+          id,
+          seq: r.seq,
+          el: jsx('div', { className: 'lw-rw lw-out', inert: true, 'aria-hidden': 'true', children: r.el.props.children }, id)
+        })
+        ctx.setTimeout(() => {
+          gone.current.delete(id)
+          set(n => n + 1)
+        }, 160)
+      }
+      for (const id of now) gone.current.delete(id)
+      shown.current = new Map(rowEls.map(r => [r.id, r]))
+      const allRows = [...rowEls, ...gone.current.values()].sort((a, b) => a.seq - b.seq)
+      const bar = allRows.length
+        ? jsx('div', {
+            className: 'lw-rows flex flex-col gap-2 pr-10 pb-1.5',
+            children: allRows.map(r => r.el)
           })
         : null
       const sendRows = target
@@ -2224,7 +2404,7 @@ export default {
               key: 'send-' + cd.key,
               role: 'status',
               'aria-live': 'polite',
-              className: 'lw-row mr-10 mb-2 flex items-center gap-2 rounded-xl border border-border/55 bg-muted/55 px-3 py-2 text-xs text-muted-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.35)] backdrop-blur-sm',
+              className: 'lw-row lw-rw mr-10 mb-2 flex items-center gap-2 rounded-xl border border-border/55 bg-muted/55 px-3 py-2 text-xs text-muted-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.35)] backdrop-blur-sm',
               style: { position: 'relative', overflow: 'hidden' },
               children: [
                 jsx('span', { key: 'p', className: 'lw-prog lw-acc-bg', 'aria-hidden': 'true', style: { transform: `scaleX(${fill})` } }),
@@ -2274,6 +2454,7 @@ export default {
         /* storage unavailable: applies until restart */
       }
       applyHideVoice()
+      applyAnim()
       // a not-yet-started hold of the old trigger is dropped; a started one still ends on its own key/button
       if (!sameTrigger(prev.trigger, next.trigger) || !sameOptTrigger(prev.trigger2, next.trigger2)) disarmHold()
       if (prev.duckOthers && !next.duckOthers) duck.stop() // turned off mid-take: put the volume back now
@@ -2703,6 +2884,15 @@ export default {
             checked: p.livePreview,
             onChange: on => update({ livePreview: on })
           }),
+          jsx(ToggleRow, {
+            key: 'anim',
+            label: 'Animations',
+            description:
+              'New live words fade in from the accent colour, dictated text glows briefly where it lands in the composer, and ' +
+              'dictation rows slide in and out. Always off when your system asks to reduce motion.',
+            checked: p.animations,
+            onChange: on => update({ animations: on })
+          }),
           jsx(ListRow, {
             key: 'style',
             title: 'Insert style',
@@ -2804,6 +2994,8 @@ export default {
       disposed = true
       duck.stop() // release now; the lease restores it anyway if this never arrives
       root.removeAttribute('data-lw-hide-voice')
+      root.removeAttribute('data-lw-anim')
+      clearLanding()
       try {
         cancelAllCountdowns(null) // ctx timers are cleared by the host too; this just drops our references
       } catch {
