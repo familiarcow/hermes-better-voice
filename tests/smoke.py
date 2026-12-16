@@ -1,9 +1,34 @@
-"""Phase-1 smoke test, in-process, against the real engine + routes. Usage: hermes-venv-python -I smoke.py <16k mono wav>"""
-import io, sys, time, wave, json, os, signal, subprocess, importlib.util
+"""Smoke test, in-process, against the real engine + routes.
+
+Usage: hermes-venv-python -I smoke.py [--final ENGINE] [--preview ENGINE] <16k mono wav>
+--final / --preview override stt.better_voice.final_backend / preview_backend for this run only (default: whatever
+config + backends.json resolve to). Run it once per engine pair you ship, e.g. the auto pair, --final faster-whisper,
+and --preview moonshine. The timing model goes to a temp eta.json, never the runtime dir's.
+"""
+import io, sys, time, wave, json, os, signal, subprocess, importlib.util, tempfile
+from pathlib import Path
 sys.path.insert(0, os.path.expanduser('~/.hermes/hermes-agent'))
 P = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+over = {}
+args = sys.argv[1:]
+while args and args[0] in ('--final', '--preview'):
+    key = {'--final': 'final_backend', '--preview': 'preview_backend'}[args.pop(0)]
+    over[key] = args.pop(0)
+sys.argv[1:] = args
+if over:
+    import hermes_cli.config as _hc
+    _orig = _hc.load_config_readonly
+    def _patched(*a, **k):
+        d = json.loads(json.dumps(_orig(*a, **k)))
+        d.setdefault('stt', {}).setdefault('better_voice', {}).update(over)
+        return d
+    _hc.load_config_readonly = _patched
 spec = importlib.util.spec_from_file_location('_better_voice_engine', P + '/engine.py')
 eng_mod = importlib.util.module_from_spec(spec); sys.modules['_better_voice_engine'] = eng_mod; spec.loader.exec_module(eng_mod)
+_ETA = Path(tempfile.mkdtemp(prefix='bv-smoke-')) / 'eta.json'
+eng_mod.Turbo._eta_path = staticmethod(lambda: _ETA)
+_reload = eng_mod.Engine._reload_spool
+eng_mod.Engine._reload_spool = lambda self: None  # don't pick up a live server's spool at construction (test 5 calls it)
 spec = importlib.util.spec_from_file_location('lw_api', P + '/dashboard/plugin_api.py')
 api = importlib.util.module_from_spec(spec); sys.modules['lw_api'] = api; spec.loader.exec_module(api)
 from fastapi import FastAPI
@@ -26,6 +51,8 @@ check('versions match across plugin.yaml, dashboard/manifest.json, engine.py, de
       f'yaml={yaml_ver} dash={dash_ver} engine={eng_mod.VERSION}')
 
 print(c.get(B + '/health').json())
+print('preview', eng_mod._preview_choice(), 'final chain', eng_mod._final_chain())
+eng_mod.Engine._reload_spool = _reload
 
 def run_take(tid, pace=True, kill_at=None):
     r = c.post(B + '/takes', json={'take_id': tid, 'client_id': 'smoke'}); assert r.status_code == 200, r.text
@@ -38,7 +65,10 @@ def run_take(tid, pace=True, kill_at=None):
         off = r.json()['have']
         if r.json()['partial'] and (not partials or partials[-1] != r.json()['partial']): partials.append(r.json()['partial'])
         if kill_at is not None and off >= kill_at:
-            subprocess.run(['pkill', '-f', 'better-voice/worker.py']); kill_at = None
+            w = eng_mod.get().get(tid).worker  # this take's preview worker only (never a live server's)
+            if w is not None and w.proc is not None:
+                os.kill(w.proc.pid, signal.SIGKILL)
+            kill_at = None
         if pace:
             d = t0 + off / 32000 - time.monotonic()
             if d > 0: time.sleep(d)
@@ -69,8 +99,10 @@ while time.monotonic() < deadline and len(res) < 2:
     time.sleep(0.3)
 check('both takes finished', len(res) == 2)
 check('A finished before B (FIFO order)', res['smoke-1'][0] <= res['smoke-2'][0])
-for tid in ('smoke-1', 'smoke-2'): print(' ', tid, res[tid][1].get('source'), '|', res[tid][1].get('text'))
+for tid in ('smoke-1', 'smoke-2'): print(' ', tid, res[tid][1].get('source'), res[tid][1].get('engine'), '|', res[tid][1].get('text'))
 check('final source is turbo', all(v[1].get('source') == 'turbo' for v in res.values()))
+want = eng_mod._final_chain()[0][0]
+check(f'final engine is {want}', all(v[1].get('engine') == want for v in res.values()), [v[1].get('engine') for v in res.values()])
 for tid in ('smoke-1', 'smoke-2'): c.post(B + f'/takes/{tid}/ack')
 check('ack removes take', c.get(B + '/takes/smoke-1').status_code == 404)
 
