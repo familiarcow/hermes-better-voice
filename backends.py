@@ -70,6 +70,7 @@ FINAL = {
         'label': 'faster-whisper (CTranslate2), in the Hermes process',
         'in_process': True,           # runs in Hermes' own Python via vendor/local_stt.py; needs faster_whisper there
         'whisper': True,
+        'vad': True,                  # Silero VAD drops silence before decoding (stt.local.vad, on by default)
         'prompt': True,
         'languages': 'all',
         'models': {
@@ -182,13 +183,30 @@ def supported(e, machine):
     return True
 
 
-def pick(machine):
-    """Setup's automatic profile for this machine: {'preview': (backend, model), 'final': (backend, model)}."""
-    preview = next(((n, PREVIEW[n]['default_model']) for n in PREVIEW_AUTO_ORDER if supported(PREVIEW[n], machine)), ('none', None))
+def speaks(e, language):
+    """The engine handles this language (None/'' = unknown: assume yes)."""
+    langs = (e or {}).get('languages', 'all')
+    return not language or langs == 'all' or language in langs
+
+
+def norm_language(v):
+    """'en', 'en-US', 'EN' -> 'en'; '', 'auto', non-strings -> ''."""
+    if not isinstance(v, str):
+        return ''
+    v = v.strip().split('-')[0].split('_')[0].lower()
+    return '' if v in ('', 'auto') else v
+
+
+def pick(machine, language=None):
+    """Setup's automatic profile for this machine (and stt.language, if set): {'preview': (backend, model),
+    'final': (backend, model)}. Every preview engine is English-only, so another language gets no live preview."""
+    language = norm_language(language)
+    preview = next(((n, PREVIEW[n]['default_model']) for n in PREVIEW_AUTO_ORDER
+                    if supported(PREVIEW[n], machine) and speaks(PREVIEW[n], language)), ('none', None))
     final = ('faster-whisper', 'large-v3-turbo')
     for n in FINAL_AUTO_ORDER:
         e = FINAL[n]
-        if supported(e, machine):
+        if supported(e, machine) and speaks(e, language):
             model = e['default_model']
             if machine.get('ram_gb') and machine['ram_gb'] <= 8 and e.get('low_ram_model'):
                 model = e['low_ram_model']

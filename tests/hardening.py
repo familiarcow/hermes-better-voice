@@ -75,7 +75,7 @@ eng_mod._final_chain = lambda *a, **k: [('faster-whisper', 'large-v3-turbo')]
 fwb = e.turbo.backend('faster-whisper')
 real_decode = fwb._locked
 release = threading.Event()
-def slow_decode(take, path, model):
+def slow_decode(take, path, model, job=None):
     release.wait(30)  # stands in for a hung faster-whisper call
     return 'late text that must be ignored'
 saved = (eng_mod.TURBO_CAP_MIN_S, eng_mod.TURBO_CAP_MULT, eng_mod.TURBO_CAP_PAD_S, eng_mod.WEDGED_SLOT_TIMEOUT_S)

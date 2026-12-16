@@ -142,15 +142,32 @@ Config keys (all under `stt.better_voice`, all optional):
 | `preview_model` | engine model from the table, or `auto`. The older `small` / `medium` / `none` still mean Moonshine at that size, or off. |
 | `final_backend` | `auto` (default) \| `mlx-whisper` \| `faster-whisper` |
 | `final_model` | engine model from the table, or `auto`. With `final_backend auto`, a `faster-whisper`-only model (`small.en`, `base.en`) selects `faster-whisper`. |
+| `transcribe_while_recording` | `false` (default) \| `true`. See below. |
+| `idle_unload_minutes` | Stop the final engine's worker process after this many idle minutes (frees its ~1.5–2 GB); it reloads when you next start recording. Default: `10` on Macs with 16 GB or less, never on bigger machines. `0` = never. |
 
 `auto` uses the profile setup recorded in `backends.json`; without one (an install from before engines were
 selectable) it is Moonshine + `faster-whisper`, exactly as before. An engine that is selected but not installed is
 skipped with a warning in the Hermes log.
 
+### Transcribe while recording (optional, off by default)
+
+`hermes config set stt.better_voice.transcribe_while_recording true` makes the final engine start on your take while
+you are still talking: at each pause of 0.6 s or more (once at least 6 s have built up), or at the quietest moment
+after about 24 s without a pause, the finished stretch is transcribed in the background. When you release, only the
+last stretch is left, so long takes finish sooner. Short takes (under about 6 s) are unchanged.
+
+It is off by default because on the test set the `faster-whisper` engine was slightly less accurate in this mode
+(WER 7.3 % vs 4.6 % for one pass over the whole take, from one dropped repeated sentence); `mlx-whisper` was not
+(3.9 % vs 4.6 %). If a stretch fails, the take quietly gets one normal pass over the whole recording at release.
+
 Tips:
-- Always set your language (`hermes config set stt.language en`). With `faster-whisper`, leaving it unset makes
-  every take about twice as slow (language detection).
-- Low on memory? Use `final_model large-v3-turbo-q4` (Apple Silicon, after `setup_runtime.py --add final=mlx-whisper:large-v3-turbo-q4`) or `preview_backend none`.
+- Always set your language (`hermes config set stt.language en`) before running setup. With `faster-whisper`, leaving
+  it unset makes every take about twice as slow (language detection). Setup reads `stt.language` (it never writes your
+  config), records it in `backends.json`, and the engine passes it to every final engine, also if the config key is
+  later removed. For a language other than English setup picks no live preview, because every preview engine is
+  English-only (an explicit `preview_backend` is still honoured).
+- Low on memory? The `mlx-whisper` worker is stopped after 10 idle minutes on Macs with 16 GB or less
+  (`idle_unload_minutes`); the next recording reloads it while you talk (about 1 s). Also: `final_model large-v3-turbo-q4` (Apple Silicon, after `setup_runtime.py --add final=mlx-whisper:large-v3-turbo-q4`) or `preview_backend none`.
 - Bias the final pass toward names, acronyms, and project jargon: `hermes config set stt.prompt "Your Company, Colleague Name, ProductName"`.
 
 ---
@@ -254,6 +271,10 @@ python tests/smoke.py your.wav                          # the configured/auto en
 python tests/smoke.py --final faster-whisper your.wav   # the in-process fallback engine
 python tests/smoke.py --preview moonshine your.wav
 python tests/engines.py your.wav                        # routing, fallback, timeout kill/respawn, ETA per engine
+python tests/stream.py your.wav                         # transcribe while recording: cuts, tail-only release, fallbacks
+python tests/language.py                                # stt.language: setup reads/records it, every engine gets it
+python tests/idle.py your.wav                           # idle unload of the final worker + reload on record start
+python tests/eta.py your-30s.wav                        # progress estimate: per engine/mode, ~0 without speech, windows
 python tests/hardening.py your.wav
 python tests/picker.py                                  # Settings engine picker routes (temp runtime dir; no audio)
 node tests/engines_view.mjs                             # the Engines section's dropdown choices and notes

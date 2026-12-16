@@ -167,7 +167,8 @@ def decode_local(path, *, owner_home, settings, max_seconds=600, progress=None):
         beam_size=5, condition_on_previous_text=False, initial_prompt=settings['initial_prompt'], vad_filter=settings['vad'],
         vad_parameters={'min_silence_duration_ms':settings['vad_min_silence_ms']},
         no_speech_threshold=settings['no_speech_prob_threshold'], log_prob_threshold=settings['logprob_threshold'])
-    report('speech_s', getattr(info, 'duration_after_vad', None) or getattr(info, 'duration', None) or 0)
+    after_vad = getattr(info, 'duration_after_vad', None)  # 0 = the VAD found no speech (not "unknown")
+    report('speech_s', after_vad if after_vad is not None else (getattr(info, 'duration', None) or 0))
     pieces, length = [], 0
     for segment in segments:
         report('segment', segment.end)
