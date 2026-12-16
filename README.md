@@ -96,7 +96,24 @@ python3 ~/.hermes/plugins/better-voice/setup_runtime.py --list
 python3 ~/.hermes/plugins/better-voice/setup_runtime.py --check
 ```
 
-### Switch engines
+### Switch engines in Settings
+
+**Settings → Plugins → Better Voice → Engines** has two dropdowns, **Live preview engine** and **Final engine**.
+They list only the engines installed on the computer running Hermes, and mark this machine's pick
+**(recommended)**. Your choice is saved as the profile in `backends.json` on the Hermes computer (Hermes's
+`config.yaml` is not touched) and applies from your next dictation, with no restart.
+
+- If an engine your machine supports isn't installed, a note under the dropdown names it, with the setup command to
+  copy. Run that on the computer Hermes runs on; Settings never downloads or installs anything itself.
+- If your Hermes config sets one of the keys below, that key still wins; Settings says so and shows what is in use.
+- **Last take** shows the engines your most recent dictation actually used, including a fallback to `faster-whisper`
+  if the chosen final engine failed.
+
+The gateway route behind it is `GET /api/plugins/better-voice/engines` (installed engines and models, what this
+machine supports, the saved pick, what is in use, the recommendation and the last take) and `POST` the same path with
+`{"preview": "ENGINE[:MODEL]" | "none", "final": "ENGINE[:MODEL]"}`.
+
+### Switch engines from the command line
 
 Install the engine once (this is the only step that downloads), then select it:
 
@@ -150,6 +167,7 @@ Open **Settings → Plugins → Better Voice** (or `⌘K` → **Better Voice: se
 - **Insertion:** insert style (`space` or `newline`).
 - **Sending:** auto-send after transcribing (off by default), countdown delay, include attachments.
 - **UI:** optionally hide Hermes's stock voice-conversation button (off by default). Recording indicators stay red; other accents follow your Hermes Desktop theme.
+- **Engines:** the live preview and final engine, from the ones installed (see [Choosing an engine](#choosing-an-engine)).
 - **Lower other audio while dictating** (macOS, off by default): see below.
 
 ---
@@ -237,6 +255,8 @@ python tests/smoke.py --final faster-whisper your.wav   # the in-process fallbac
 python tests/smoke.py --preview moonshine your.wav
 python tests/engines.py your.wav                        # routing, fallback, timeout kill/respawn, ETA per engine
 python tests/hardening.py your.wav
+python tests/picker.py                                  # Settings engine picker routes (temp runtime dir; no audio)
+node tests/engines_view.mjs                             # the Engines section's dropdown choices and notes
 ```
 
 "Lower other audio" tests. On a Mac, `--real` and `tests/helper.py` change the real output volume briefly and always

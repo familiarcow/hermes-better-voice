@@ -223,7 +223,9 @@ def _final_chain(model=None, prompt=None, language=None):
         seen.add(name)
         e = bk.FINAL[name]
         if name == 'faster-whisper':
-            m = fw_model(want)
+            # the profile's faster-whisper model counts when faster-whisper IS the profile's engine (picked in Settings)
+            pm = prof.get('model') if prof.get('backend') == 'faster-whisper' and not want else None
+            m = fw_model(want or pm)
         elif want and want in e['models']:
             m = want
         elif want and name != b:
@@ -248,6 +250,160 @@ def _final_chain(model=None, prompt=None, language=None):
     if primary and primary[0] != 'faster-whisper' and _fw_available():
         chain.append(('faster-whisper', fw_model(want)))
     return chain
+
+
+# ---- engine picker (GET/POST /api/plugins/better-voice/engines) ------------------------------------------------
+# The choice is the `profile` in $RT/backends.json, the same record setup_runtime.py writes and _preview_choice() /
+# _final_chain() read on every take (no cache), so a change applies to the next take without a restart. Config keys
+# (stt.better_voice.*_backend / *_model) still win over it; the report says when they do. Never edits config.yaml.
+_LAST = {}
+_PICK_LOCK = threading.Lock()
+_MACHINE = None
+
+
+def _note_last(take):
+    """Remember which engines the latest dictation actually used (shown in Settings)."""
+    global _LAST
+    final = ''
+    if take.source == 'turbo' and take.engine:
+        final = f'{take.engine}:{take.engine_model}' if take.engine_model else take.engine
+    primary = (take.route or [(None, None)])[0][0]
+    _LAST = {'at': take.wall, 'preview': take.preview_engine or '', 'final': final, 'source': take.source or '',
+             'fallback': bool(final and primary and take.engine != primary), 'error': take.error or ''}
+
+
+def _machine():
+    global _MACHINE
+    if _MACHINE is None:
+        _MACHINE = _backends().detect()
+    return _MACHINE
+
+
+def setup_command(kind, name, model):
+    """The (copyable) command that installs one engine; the gateway never installs or downloads anything itself."""
+    d = str(PLUGIN_DIR)
+    home = str(Path.home())
+    if d == home or d.startswith(home + os.sep):
+        d = '~' + d[len(home):]
+    return f'python3 {d}/setup_runtime.py --add {kind}={name}:{model}'
+
+
+def _overrides():
+    """Config keys that win over the Settings pick: {'preview': [...], 'final': [...]} of 'key=value' strings."""
+    s = _bv_cfg()
+    bk = _backends()
+    out = {'preview': [], 'final': []}
+    pb = _cfg_str(s, 'preview_backend', 'preview_engine')
+    pm = _cfg_str(s, 'preview_model')
+    if pb != 'auto':
+        out['preview'].append(f'preview_backend={pb}')
+    elif pm == 'none' or pm in bk.PREVIEW['moonshine']['models']:
+        out['preview'].append(f'preview_model={pm}')
+    fb = _cfg_str(s, 'final_backend', 'final_engine')
+    fm = _cfg_str(s, 'final_model')
+    if fb != 'auto':
+        out['final'].append(f'final_backend={fb}')
+    if fm != 'auto':
+        out['final'].append(f'final_model={fm}')
+    return out
+
+
+def engines_report():
+    """What Settings shows: every registry engine/model with installed + supported flags, the saved pick, what a take
+    would use right now, this machine's recommendation, config overrides, and what the last dictation used."""
+    bk = _backends()
+    rt = _rt()
+    mach = _machine()
+    rec = bk.pick(mach)
+    prof = bk.read_manifest(rt).get('profile') or {}
+    fw_ok = _fw_available()
+    out = {'machine': mach, 'kinds': {}}
+    try:
+        eff_p = _preview_choice()
+    except Exception:
+        eff_p = ('unknown', None)
+    try:
+        chain = _final_chain()
+        eff_f = chain[0] if chain else ('none', None)
+    except Exception:
+        eff_f = ('unknown', None)
+    over = _overrides()
+    for kind, reg in (('preview', bk.PREVIEW), ('final', bk.FINAL)):
+        opts = []
+        for name, e in reg.items():
+            sup = bk.supported(e, mach)
+            for model, m in e['models'].items():
+                inst = bk.installed(rt, kind, name, model) and (fw_ok if e.get('in_process') else True)
+                opts.append({'id': f'{name}:{model}', 'engine': name, 'model': model, 'label': e['label'],
+                             'installed': bool(inst), 'supported': bool(sup), 'size': m.get('size') or 0,
+                             'languages': e.get('languages', 'all'),
+                             'command': '' if inst or not sup else setup_command(kind, name, model)})
+        r = rec[kind]
+        p = prof.get(kind) or {}
+        e = eff_p if kind == 'preview' else eff_f
+        out['kinds'][kind] = {
+            'options': opts,
+            'recommended': f'{r[0]}:{r[1]}' if r[1] else r[0],
+            'saved': (f"{p['backend']}:{p['model']}" if p.get('model') else p['backend']) if p.get('backend') else '',
+            'effective': f'{e[0]}:{e[1]}' if e[1] else e[0],
+            'overridden_by': over[kind],
+        }
+    out['last'] = dict(_LAST)
+    return out
+
+
+def _parse_pick(kind, v):
+    """'engine:model' (or 'engine' for its default model; 'none' for preview off) -> (engine, model) or raise."""
+    bk = _backends()
+    if not isinstance(v, str) or not v or len(v) > 80:
+        raise ValueError(f'bad_{kind}')
+    if kind == 'preview' and v == 'none':
+        return ('none', None)
+    name, _, model = v.partition(':')
+    e = bk.entry(kind, name)
+    if not e:
+        raise ValueError(f'unknown_{kind}_engine')
+    model = model or e['default_model']
+    if model not in e['models']:
+        raise ValueError(f'unknown_{kind}_model')
+    if not bk.supported(e, _machine()):
+        raise ValueError(f'{kind}_not_supported')
+    if not bk.installed(_rt(), kind, name, model) or (e.get('in_process') and not _fw_available()):
+        raise ValueError(f'{kind}_not_installed')
+    return (name, model)
+
+
+def set_engines(preview=None, final=None):
+    """Save the preview and/or final pick as the backends.json profile (atomic write; other manifest keys kept)."""
+    picks = {}
+    if preview is not None:
+        picks['preview'] = _parse_pick('preview', preview)
+    if final is not None:
+        picks['final'] = _parse_pick('final', final)
+    if not picks:
+        raise ValueError('nothing_to_set')
+    bk = _backends()
+    rt = _rt()
+    with _PICK_LOCK:
+        d = bk.read_manifest(rt)
+        if (rt / bk.MANIFEST).exists() and not d:
+            raise ValueError('manifest_unreadable')  # never clobber a file we could not parse
+        prof = d.get('profile') if isinstance(d.get('profile'), dict) else {}
+        if 'preview' not in prof and 'preview' not in picks:
+            picks['preview'] = _preview_choice()  # first save: pin what is in use now for the side not being set
+        if 'final' not in prof and 'final' not in picks:
+            c = _final_chain()
+            picks['final'] = c[0] if c else ('faster-whisper', 'large-v3-turbo')
+        for kind, (name, model) in picks.items():
+            prof[kind] = {'backend': name, 'model': model}
+        d['version'] = d.get('version') or 1
+        d['profile'] = prof
+        rt.mkdir(parents=True, exist_ok=True)
+        tmp = rt / f'{bk.MANIFEST}.{os.getpid()}.{threading.get_ident()}.tmp'
+        tmp.write_text(json.dumps(d, indent=2) + '\n')
+        os.replace(tmp, rt / bk.MANIFEST)
+    _log.info('engines picked in Settings: %s', ', '.join(f'{k}={n}:{m}' for k, (n, m) in picks.items()))
+    return engines_report()
 
 
 def _stt_section():
@@ -467,6 +623,8 @@ class Take:
         self.est_s = None                 # expected final-pass seconds, fixed when turbo picks the take up
         self.route = None                 # [(backend, model)] chosen when turbo picks the take up (first = primary)
         self.engine = ''                  # backend that produced (or last attempted) the final text
+        self.engine_model = ''            # ...and its model
+        self.preview_engine = ''          # 'backend:model' of the live-preview worker this take streamed to, if any
         self.fin_at = None
         self.done = threading.Event()
         self.lock = threading.RLock()
@@ -507,6 +665,7 @@ class Take:
                     self.e.pool.release(w)
                     return
                 w.begin(self)
+                self.preview_engine = f'{w.backend}:{w.model}' if w.model else w.backend
                 if self.pcm:
                     w.send(b'A', bytes(self.pcm))  # replay what was buffered before a worker was free
                 self.worker = w
@@ -1264,6 +1423,7 @@ class Turbo:
                     take.est_s = (now - (take.fin_at or now)) + self._est_for(take, name, model)
                 self.active = name
                 take.engine = name
+                take.engine_model = model or ''
                 try:
                     return self.backend(name).run(take, path, model, self.cap_seconds(take))
                 except TimeoutError:
@@ -1320,6 +1480,8 @@ class Turbo:
             finally:
                 with take.lock:
                     take.pcm.clear()
+                if take.ext_path is None and take.state in ('done', 'error'):
+                    _note_last(take)
                 take.done.set()
 
 

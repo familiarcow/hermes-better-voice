@@ -196,6 +196,27 @@ async def recover(request: Request, take_id: str = '', client_id: str = ''):
     return t.info()
 
 
+# ── engine picker (Settings → Engines). Saves to the backends.json profile, never to config.yaml; no installs. ──
+def _engine_mod():
+    _engine()
+    return sys.modules['_better_voice_engine']
+
+
+@router.get('/engines')
+async def engines():
+    return await asyncio.to_thread(_engine_mod().engines_report)
+
+
+@router.post('/engines')
+async def set_engines(request: Request):
+    b = await _json(request)
+    pv, fn = b.get('preview'), b.get('final')
+    try:
+        return await asyncio.to_thread(_engine_mod().set_engines, pv, fn)
+    except ValueError as ex:
+        return _bad(str(ex)[:80])
+
+
 # ── lower other audio while dictating (single-computer mode; see duck.py) ──
 def _duck_unsupported():
     m = _duck_mod()
