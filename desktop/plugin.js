@@ -51,7 +51,9 @@ const DEFAULTS = {
   insertStyle: 'inline', // 'inline' | 'block'
   livePreview: true,
   trigger: { kind: 'key', code: 'Space' }, // or { kind: 'mouse', button: MouseEvent.button }
-  sendAttachments: true // click the composer's own Send button so attachments go too
+  sendAttachments: true, // click the composer's own Send button so attachments go too
+  duckOthers: false, // macOS: lower other audio while dictating
+  duckLevelPct: 15 // 0-50 in steps of 5: % OF THE CURRENT volume (relative, never louder)
 }
 const HOLD_CHOICES = [150, 250, 400]
 
@@ -114,7 +116,9 @@ const sanitize = raw => {
     insertStyle: r.insertStyle === 'block' ? 'block' : 'inline',
     livePreview: bool('livePreview', DEFAULTS.livePreview),
     trigger: sanitizeTrigger(r.trigger),
-    sendAttachments: bool('sendAttachments', DEFAULTS.sendAttachments)
+    sendAttachments: bool('sendAttachments', DEFAULTS.sendAttachments),
+    duckOthers: bool('duckOthers', DEFAULTS.duckOthers),
+    duckLevelPct: DUCK_LEVELS.includes(Number(r.duckLevelPct)) ? Number(r.duckLevelPct) : DEFAULTS.duckLevelPct
   }
 }
 const SEND_RETRY_MS = 10_000
@@ -155,6 +159,122 @@ const notify = () => {
 }
 let seqN = 0
 const rootEl = () => document.documentElement
+
+// ── lower other audio while dictating (macOS) ──
+// Two transports, chosen automatically (resolve()):
+//  - 'helper': a tiny helper on THIS computer at 127.0.0.1:HELPER_PORT (desktop/helper/), for split setups where
+//    the gateway runs elsewhere. Token-gated (X-BV-Token).
+//  - 'gateway': the plugin's own /duck/* routes, only when the gateway runs on this same computer.
+// The level is RELATIVE (a % of the current volume) and the volume is never raised. Holds carry a 3 s lease that
+// is renewed every second, so a crash/reload/quit restores the volume by itself; the server side also keeps a
+// crash-restore state file and leaves a volume the user changed mid-take alone. Everything here fails open:
+// dictation never waits on it and an error just means the audio isn't lowered.
+const HELPER_PORT = 47821
+const HELPER_VERSION = '1.0' // desktop/helper/bv-helper.pl $VERSION; an older running helper shows "Update"
+const DUCK_LEASE_MS = 3000
+const DUCK_RENEW_MS = 1000
+const DUCK_LEVELS = [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50]
+const LOOPBACK_HOST = /^(127\.\d+\.\d+\.\d+|localhost|\[?::1\]?)$/i
+const verLess = (a, b) => {
+  const pa = String(a || '0').split('.').map(Number)
+  const pb = String(b || '0').split('.').map(Number)
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0)
+    if (d) return d < 0
+  }
+  return false
+}
+// deps: { helper(path, {method, body}) -> {status, json}, gateway(path, {method, body}) -> json,
+//         isLocalGateway() -> bool, enabled() -> bool, level() -> 0-50, startDelayMs() -> ms,
+//         setTimeout, clearTimeout, setInterval, clearInterval, now() }
+export function createDucker(deps) {
+  let cache = null // { at, info }
+  let chain = Promise.resolve() // hold/renew/release go out strictly in order
+  let take = null // { mode, delay, renew, holding, cancelled }
+  const run = fn => {
+    const p = chain.then(fn, fn)
+    chain = p.catch(() => {})
+    return p
+  }
+  const helperStatus = async () => {
+    try {
+      const r = await deps.helper('/status', { method: 'GET' })
+      return r && r.status === 200 && r.json && r.json.version ? r.json : null
+    } catch {
+      return null
+    }
+  }
+  const gatewayStatus = async () => {
+    try {
+      const j = await deps.gateway('/duck/status', { method: 'GET' })
+      return j && typeof j === 'object' ? j : null
+    } catch {
+      return null // an older gateway without the routes (not restarted yet) lands here
+    }
+  }
+  // { mode: 'helper'|'gateway'|'none', helper: status|null, local: bool, gateway: status|null }
+  const resolve = async (force = false) => {
+    if (!force && cache && deps.now() - cache.at < 15_000) return cache.info
+    const helper = await helperStatus()
+    let local = false
+    try {
+      local = !!(await deps.isLocalGateway())
+    } catch {
+      local = false
+    }
+    const gateway = local ? await gatewayStatus() : null
+    let mode = 'none'
+    if (helper && helper.token_ok === true) mode = 'helper'
+    else if (local && gateway && gateway.supported) mode = 'gateway'
+    const info = { mode, helper, local, gateway }
+    cache = { at: deps.now(), info }
+    return info
+  }
+  const send = async (mode, path, body) => {
+    try {
+      if (mode === 'helper') {
+        const r = await deps.helper(path, { method: 'POST', body })
+        if (r && r.status === 401) cache = null // token changed (repair re-keyed it): re-resolve next time
+        return r && r.json
+      }
+      return await deps.gateway(`/duck${path}`, { method: 'POST', body })
+    } catch {
+      cache = null
+      return null
+    }
+  }
+  const start = () => {
+    if (take) stop()
+    if (!deps.enabled()) return
+    const t = { mode: 'none', delay: 0, renew: 0, holding: false, cancelled: false }
+    take = t
+    // lower just AFTER the start beep, so the beep is heard at the normal volume
+    t.delay = deps.setTimeout(async () => {
+      t.delay = 0
+      const info = await resolve()
+      if (t.cancelled || info.mode === 'none') return
+      t.mode = info.mode
+      const level = deps.level()
+      t.holding = true // from here on, stop() always sends a release (even if this hold's answer never arrives)
+      run(() => send(t.mode, '/hold', { level, lease_ms: DUCK_LEASE_MS }))
+      t.renew = deps.setInterval(() => {
+        if (!t.cancelled) run(() => send(t.mode, '/hold', { level, lease_ms: DUCK_LEASE_MS }))
+      }, DUCK_RENEW_MS)
+    }, Math.max(0, deps.startDelayMs()))
+  }
+  // -> { held, done }: `done` resolves once the volume is back (await it, capped, before the stop beep)
+  const stop = () => {
+    const t = take
+    take = null
+    if (!t) return { held: false, done: Promise.resolve() }
+    t.cancelled = true
+    if (t.delay) deps.clearTimeout(t.delay)
+    if (t.renew) deps.clearInterval(t.renew)
+    if (!t.holding) return { held: false, done: Promise.resolve() }
+    return { held: true, done: run(() => send(t.mode, '/release', {})) }
+  }
+  return { resolve, start, stop, invalidate: () => (cache = null), get active() { return !!take } }
+}
 
 export default {
   id: ID,
@@ -332,6 +452,78 @@ export default {
         /* silent */
       }
     }
+
+    // ── lower other audio while dictating (see createDucker) ──
+    // The helper's key: made here, kept in ctx.storage, handed to the helper by its install command.
+    let duckToken = ''
+    try {
+      duckToken = String(ctx.storage.get('duckToken', '') || '')
+    } catch {
+      duckToken = ''
+    }
+    if (!/^[A-Za-z0-9_-]{32,128}$/.test(duckToken)) {
+      const b = new Uint8Array(24)
+      crypto.getRandomValues(b)
+      duckToken = Array.from(b, x => x.toString(16).padStart(2, '0')).join('')
+      try {
+        ctx.storage.set('duckToken', duckToken)
+      } catch {
+        /* per-launch key: setup would need repeating after a restart */
+      }
+    }
+    const helperFetch = async (path, { method = 'GET', body } = {}) => {
+      const ac = new AbortController()
+      const timer = setTimeout(() => ac.abort(), 800)
+      try {
+        const r = await fetch(`http://127.0.0.1:${HELPER_PORT}${path}`, {
+          method,
+          headers: { 'x-bv-token': duckToken, ...(body ? { 'content-type': 'application/json' } : {}) },
+          body: body ? JSON.stringify(body) : undefined,
+          signal: ac.signal,
+          cache: 'no-store',
+          credentials: 'omit'
+        })
+        let json = null
+        try {
+          json = await r.json()
+        } catch {
+          json = null
+        }
+        return { status: r.status, json }
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+    // Is the gateway on this computer? Desktop's own spawned gateway reports connection 'local'; a registered
+    // URL connection counts when its host is loopback. Anything else (Tailscale, LAN, SSH, cloud) is another machine.
+    const isLocalGateway = async () => {
+      const id = host.state?.connectionId?.get?.() ?? null
+      if (id === 'local') return true
+      if (typeof host.connections !== 'function') return false
+      const rows = await host.connections()
+      const row = (rows || []).find(r => (id ? r.id === id : r.primary))
+      if (!row) return false
+      if (row.kind === 'local') return true
+      const h = row.url ? new URL(row.url).hostname : row.kind === 'ssh' ? String(row.host || '') : ''
+      return LOOPBACK_HOST.test(h)
+    }
+    const duck = createDucker({
+      helper: helperFetch,
+      gateway: (path, opts) => api(path, { ...opts, timeoutMs: 2000 }),
+      isLocalGateway,
+      enabled: () => IS_MAC && !!P().duckOthers,
+      level: () => P().duckLevelPct,
+      startDelayMs: () => {
+        if (!P().beeps) return 0
+        const spec = (BEEP_SOUNDS[P().beepSound] || BEEP_SOUNDS.softsub).start
+        return Math.round(Math.max(...(Array.isArray(spec) ? spec : [spec]).map(v => (v.at || 0) + v.dur)) * 1000) + 20
+      },
+      setTimeout: (fn, ms) => setTimeout(fn, ms),
+      clearTimeout: id => clearTimeout(id),
+      setInterval: (fn, ms) => setInterval(fn, ms),
+      clearInterval: id => clearInterval(id),
+      now: () => Date.now()
+    })
 
     // ── microphone: one stream, warm for WARM_MS after the last take ──
     let mic = null // { stream, ac, an, proc, ring: Int16Array[], ringN }
@@ -630,6 +822,7 @@ export default {
       for (const c of m.ring) append(t, c)
       S.recording = t
       S.takes.push(t)
+      duck.start() // lowers other audio just after the start beep (when enabled)
       root.dataset.lw = 'recording'
       startMeter()
       clearInterval(ticker)
@@ -656,7 +849,12 @@ export default {
       cancelAnimationFrame(raf)
       raf = 0
       clearLevel()
-      if (why !== 'discard') beep('stop')
+      // put other audio back first, so the stop beep plays at the normal volume (capped wait; never blocks)
+      const unduck = duck.stop()
+      if (why !== 'discard') {
+        if (unduck.held) Promise.race([unduck.done, sleep(300)]).then(() => beep('stop'))
+        else beep('stop')
+      }
       scheduleWarmClose()
       if (t.n / 16000 < MIN_TAKE_S) {
         // accidental tap/hold: drop it
@@ -1928,6 +2126,7 @@ export default {
       applyHideVoice()
       // a not-yet-started hold of the old trigger is dropped; a started one still ends on its own key/button
       if (!sameTrigger(prev.trigger, next.trigger)) disarmHold()
+      if (prev.duckOthers && !next.duckOthers) duck.stop() // turned off mid-take: put the volume back now
       if (prev.autoSend && !next.autoSend) cancelAllCountdowns()
       if (next.autoSendDelaySec < prev.autoSendDelaySec)
         for (const cd of countdowns.values()) cd.left = Math.min(cd.left, next.autoSendDelaySec)
@@ -2035,6 +2234,216 @@ export default {
       })
     }
 
+    // ── "Lower other audio" settings (macOS only) ──
+    const helperCmd = action => {
+      const dir = `~/.hermes/desktop-plugins/${PLUGIN_ID}/helper`
+      return action === 'remove' ? `bash ${dir}/uninstall.sh` : `bash ${dir}/install.sh ${duckToken}`
+    }
+    const SETUP_ASK = {
+      setup: 'Set up the Better Voice audio helper on this computer',
+      update: 'Update the Better Voice audio helper on this computer',
+      repair: 'Repair the Better Voice audio helper on this computer',
+      remove: 'Remove the Better Voice audio helper from this computer'
+    }
+    // A fixed request for the agent (the plugin's better-voice-helper skill has the exact steps). It runs through
+    // the agent's normal command approval on the user's computer; the user reads it and presses Enter.
+    const setupRequest = action =>
+      `${SETUP_ASK[action]}: the computer I'm using Hermes Desktop on, not the Hermes server. ` +
+      `Follow the better-voice:better-voice-helper skill and run exactly this command on my computer:\n${helperCmd(action)}`
+    const openSetupChat = async action => {
+      try {
+        await host.newChat()
+      } catch {
+        return false
+      }
+      for (let i = 0; i < 12; i++) {
+        try {
+          if (await host.composer.setDraft(null, setupRequest(action))) return true
+        } catch {
+          /* composer not mounted yet */
+        }
+        await sleep(150)
+      }
+      return false
+    }
+    const copyText = async text => {
+      try {
+        if (ctx.os && (await ctx.os.writeClipboard(text))) return true
+      } catch {
+        /* fall through */
+      }
+      try {
+        await navigator.clipboard.writeText(text)
+        return true
+      } catch {
+        return false
+      }
+    }
+    const storageFlag = (key, value) => {
+      try {
+        if (value === undefined) return !!ctx.storage.get(key, false)
+        ctx.storage.set(key, value)
+      } catch {
+        /* storage unavailable */
+      }
+      return !!value
+    }
+    // what the status row says and offers, from resolve()'s answer
+    const duckState = info => {
+      const h = info && info.helper
+      if (h && h.token_ok === true) {
+        if (verLess(h.version, HELPER_VERSION))
+          return { text: `Update available (v${h.version} → v${HELPER_VERSION})`, action: 'update' }
+        return { ok: true, text: `Connected (v${h.version})`, action: 'remove' }
+      }
+      if (info && info.mode === 'gateway') return { ok: true, text: 'Works on this computer', action: null }
+      if (info && info.local)
+        return { text: 'Restart Hermes to finish updating Better Voice, then reopen this page.', action: null }
+      if (h && h.token_ok === false) return { text: "Helper installed, but its key doesn't match", action: 'repair' }
+      if (storageFlag('duckHelperSeen')) return { text: 'Helper not responding', action: 'repair' }
+      return { text: 'Needs a small helper on this computer', action: 'setup' }
+    }
+    const DUCK_BUTTON = { setup: 'Set up', update: 'Update', repair: 'Repair', remove: 'Remove' }
+    function DuckStatus() {
+      const [info, setInfo] = useState(null)
+      const [note, setNote] = useState('')
+      const [copied, setCopied] = useState(false)
+      useEffect(() => {
+        let alive = true
+        const poll = async () => {
+          const i = await duck.resolve(true)
+          if (!alive) return
+          if (i.helper && i.helper.token_ok === true) storageFlag('duckHelperSeen', true)
+          setInfo(i)
+        }
+        poll()
+        const id = setInterval(poll, 2000) // flips to "Connected" within ~2 s of the install finishing
+        return () => {
+          alive = false
+          clearInterval(id)
+        }
+      }, [])
+      if (!info) return jsx('span', { className: 'text-xs text-muted-foreground', children: 'Checking…' })
+      const st = duckState(info)
+      const act = st.action
+      return jsxs('div', {
+        className: 'flex flex-col items-end gap-1',
+        children: [
+          jsxs('div', {
+            key: 'r',
+            className: 'flex items-center gap-1.5',
+            children: [
+              jsx('span', {
+                key: 's',
+                role: 'status',
+                className: st.ok ? 'text-xs lw-acc' : 'text-xs text-muted-foreground',
+                children: st.ok ? `✓ ${st.text}` : st.text
+              }),
+              act
+                ? jsx(Button, {
+                    key: 'a',
+                    type: 'button',
+                    size: 'sm',
+                    variant: act === 'remove' ? 'ghost' : 'outline',
+                    onClick: async () => {
+                      setNote('')
+                      if (act === 'remove') storageFlag('duckHelperSeen', false)
+                      if (!(await openSetupChat(act))) {
+                        const ok = await copyText(helperCmd(act))
+                        setNote(
+                          ok
+                            ? "Couldn't open a chat. The command is copied: paste it into Terminal on this computer."
+                            : "Couldn't open a chat. Use Copy command and paste it into Terminal on this computer."
+                        )
+                      }
+                    },
+                    children: DUCK_BUTTON[act]
+                  })
+                : null,
+              act
+                ? jsx(Button, {
+                    key: 'c',
+                    type: 'button',
+                    size: 'sm',
+                    variant: 'ghost',
+                    title: helperCmd(act).replace(duckToken, '…'),
+                    onClick: async () => {
+                      if (await copyText(helperCmd(act))) {
+                        setCopied(true)
+                        setTimeout(() => setCopied(false), 2000)
+                      } else setNote("Couldn't copy. Allow clipboard access, or use the button on the left.")
+                    },
+                    children: copied ? 'Copied' : 'Copy command'
+                  })
+                : null
+            ]
+          }),
+          note ? jsx('span', { key: 'n', className: 'max-w-80 text-right text-xs text-muted-foreground', children: note }) : null
+        ]
+      })
+    }
+    function DuckLevel() {
+      const p = useValue(prefs)
+      const [v, setV] = useState(p.duckLevelPct)
+      useEffect(() => setV(p.duckLevelPct), [p.duckLevelPct])
+      const commit = () => {
+        if (v !== P().duckLevelPct) update({ duckLevelPct: v })
+      }
+      return jsxs('div', {
+        className: 'flex items-center gap-2',
+        children: [
+          jsx('input', {
+            key: 'r',
+            type: 'range',
+            min: 0,
+            max: 50,
+            step: 5,
+            value: v,
+            'aria-label': 'Other audio level, percent of the current volume',
+            className: 'h-1 w-40 cursor-pointer',
+            style: { accentColor: 'var(--ui-accent, var(--color-primary))' },
+            onChange: e => setV(Number(e.target.value)),
+            // saved on release, not on every drag step
+            onPointerUp: commit,
+            onKeyUp: commit,
+            onBlur: commit
+          }),
+          jsx('span', { key: 'v', className: 'w-9 text-right text-xs tabular-nums text-muted-foreground', children: `${v}%` })
+        ]
+      })
+    }
+    const duckRows = p =>
+      !IS_MAC
+        ? []
+        : [
+            jsx(ToggleRow, {
+              key: 'duck',
+              label: 'Lower other audio while dictating',
+              description:
+                'Turns other sound on this Mac (YouTube, Spotify, Music…) down while you hold to talk, and back up when you let go.',
+              checked: p.duckOthers,
+              onChange: on => update({ duckOthers: on })
+            }),
+            p.duckOthers
+              ? jsx(ListRow, {
+                  key: 'duckLevel',
+                  title: 'Other audio level',
+                  description: `A share of your current volume: at ${p.duckLevelPct}%, 60 becomes ${Math.round((60 * p.duckLevelPct) / 100)}. 0% = silent. It never turns anything up.`,
+                  action: jsx(DuckLevel, {})
+                })
+              : null,
+            p.duckOthers
+              ? jsx(ListRow, {
+                  key: 'duckStatus',
+                  title: 'Audio control on this computer',
+                  description:
+                    'When Hermes runs on another computer, this one needs a small helper to change its volume. Set up asks ' +
+                    'Hermes to install it here (you approve the command); Copy command lets you paste it into Terminal instead.',
+                  action: jsx(DuckStatus, {})
+                })
+              : null
+          ]
+
     function SettingsPage() {
       const p = useValue(prefs)
       const spaceTrig = sameTrigger(p.trigger, SPACE_TRIGGER)
@@ -2074,6 +2483,7 @@ export default {
               }
             })
           }),
+          ...duckRows(p),
           jsx(ListRow, {
             key: 'style',
             title: 'Insert style',
@@ -2171,6 +2581,7 @@ export default {
 
     ctx.onDispose(() => {
       disposed = true
+      duck.stop() // release now; the lease restores it anyway if this never arrives
       root.removeAttribute('data-lw-hide-voice')
       try {
         cancelAllCountdowns(null) // ctx timers are cleared by the host too; this just drops our references
