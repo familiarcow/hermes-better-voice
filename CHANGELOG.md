@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased (worklet)
+- **Mic capture on an AudioWorklet:** replaces the deprecated `ScriptProcessorNode` (Chromium's console deprecation warning is gone). Same 16 kHz Int16 PCM in the same 2048-sample blocks, same pre-roll and waveform; the worklet loads from a Blob URL and the old ScriptProcessor stays as an automatic fallback. New test: `tests/mic_worklet.mjs`.
+
 ## Unreleased (lower-audio)
 - **Lower other audio while dictating (macOS, off by default):** other sound drops to a level you choose (0–50% *of the current volume*, 25% by default, never louder) just after the start beep, and comes back just before the stop beep. Esc, cancel and a lost microphone restore it too. A 3-second lease renewed every second, a crash-restore state file and "your own volume change wins" keep it from getting stuck low.
 - **Same computer:** the plugin's own gateway routes (`/duck/hold`, `/duck/release`, `/duck/status`) set the volume with `osascript`; nothing to install.
