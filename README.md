@@ -8,7 +8,7 @@ Fully local voice dictation for Hermes Desktop.
 - **Clean Escape abort:** press `Esc` while recording or transcribing to quit cleanly — nothing is transcribed or inserted.
 - **Queued send & optional auto-send:** press `Enter` while transcribing to send once the text lands, or enable auto-send for an in-bar countdown ring (type, record again, click `✕`, or press `Esc` to cancel). Attachments go along when the composer's Send button is available.
 - **Crash & dropout recovery:** cancelling a row with `✕` offers Undo. Unfinished takes are spooled locally and recoverable via `⌘K` → **Better Voice: restore recent dictations**; failed takes can be retried via `⌘K` → **Better Voice: retry failed dictations**.
-- **Your trigger:** hold `Space` (works even when focus is on the chat instead of the composer), pick any key or mouse button, or hold/tap the mic button.
+- **Your trigger:** hold `Space` (works even when focus is on the chat instead of the composer), pick any key or mouse button (plus an optional second one), or hold/tap the mic button.
 - **100% local:** audio never leaves your machine (or your own Hermes host).
 
 ---
@@ -142,7 +142,9 @@ Tips:
 
 Open **Settings → Plugins → Better Voice** (or `⌘K` → **Better Voice: settings**):
 
-- **Trigger:** hold-to-talk key or mouse button (default `Space`), plus hold delay.
+- **Trigger:** hold-to-talk key or mouse button (default `Space`), an optional **second trigger** (none by default;
+  same rules, can't be the same as the first; **Clear** removes it), plus hold delay. Either trigger starts a take and
+  the release of that same trigger stops it; pressing the other one mid-take does nothing.
 - **Feedback:** start/stop sound (`Off`, `Soft sub` default, or `Marimba` with preview), live preview on/off.
 - **Insertion:** insert style (`space` or `newline`).
 - **Sending:** auto-send after transcribing (off by default), countdown delay, include attachments.
