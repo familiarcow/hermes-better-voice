@@ -323,6 +323,26 @@ mani = m._backends().read_manifest(m._rt())
 check('the setting lives in this profile only (A and B have no idle setting)',
       not (HA_ / 'better-voice' / 'backends.json').exists() and not (HB / 'better-voice' / 'backends.json').exists() and mani['profile']['idle_unload_minutes'] == 10)
 
+# ---- the same through the REST route Settings uses ----
+import types
+sys.modules['_better_voice_duck'] = types.SimpleNamespace(recover_in_background=lambda: None)
+api_spec = importlib.util.spec_from_file_location('bv_api_shared', P / 'dashboard' / 'plugin_api.py')
+api = importlib.util.module_from_spec(api_spec); api_spec.loader.exec_module(api)
+from fastapi import FastAPI
+from starlette.testclient import TestClient
+app = FastAPI(); app.include_router(api.router, prefix='/api/plugins/better-voice')
+c = TestClient(app); EP = '/api/plugins/better-voice/engines'
+r = c.post(EP, json={'idle_unload_minutes': '30'})
+check('POST /engines idle_unload_minutes=30 saves it', r.status_code == 200 and r.json()['idle']['saved'] == 30, r.text[:120])
+check('GET /engines reads it back', c.get(EP).json()['idle'] == {'saved': 30, 'effective': 30, 'overridden_by': []})
+r = c.post(EP, json={'idle_unload_minutes': '7'})
+check('POST /engines refuses a value Settings does not offer', r.status_code == 400 and r.json()['error'] == 'bad_idle_unload_minutes', r.text)
+r = c.post(EP, json={'idle_unload_minutes': '0'})
+check('POST /engines Keep loaded (0)', r.status_code == 200 and r.json()['idle']['saved'] == 0)
+m.set_engines(idle=10)
+if m.ENGINE is not None:
+    m.ENGINE.shutdown()
+
 # ---- fallback ----
 CFG['stt']['better_voice']['shared_engine'] = False
 fin.kill()
@@ -350,6 +370,21 @@ check('runtime_dir: a real better-voice/ install wins', bk.runtime_dir(H) == H /
 (ROOT / 'live-whisper' / 'backends.json').write_text(json.dumps({'installed': {'mlx-whisper': {'kind': 'final', 'models': ['large-v3-turbo']}}}))
 check('_ert: profile C (no install) -> the root runtime dir', m._ert() == (ROOT / 'live-whisper').resolve(), str(m._ert()))
 check('_rt: profile C keeps its own runtime dir for its data', str(m._rt()).startswith(str(HC.resolve())), str(m._rt()))
+
+(ROOT / 'live-whisper' / 'backends.json').write_text(json.dumps({
+    'installed': {'mlx-whisper': {'kind': 'final', 'models': ['large-v3-turbo']}},
+    'profile': {'final': {'backend': 'mlx-whisper', 'model': 'large-v3-turbo'}, 'preview': {'backend': 'none'},
+                'idle_unload_minutes': 30, 'transcribe_while_recording': 'on'}}))
+m.set_engines(idle=10)                                    # C's own manifest: an idle setting, no engine picks
+own = json.loads((m._rt() / 'backends.json').read_text())['profile']
+check('_pick: a profile that never chose an engine gets the install\'s (setup\'s) picks',
+      'final' not in own and m._pick('final') == {'backend': 'mlx-whisper', 'model': 'large-v3-turbo'} and m._pick('preview') == {'backend': 'none'})
+check("_pick: nothing else is inherited (C's idle stays its own 10, stream its own auto)",
+      m._idle_saved() == 10 and m._stream_saved() == 'auto', f'{m._idle_saved()} {m._stream_saved()}')
+mp = json.loads((m._rt() / 'backends.json').read_text())
+mp['profile']['final'] = {'backend': 'faster-whisper', 'model': 'small'}
+(m._rt() / 'backends.json').write_text(json.dumps(mp))
+check("_pick: the profile's own choice wins", m._pick('final') == {'backend': 'faster-whisper', 'model': 'small'})
 
 for pid in daemons_for(RUN) + daemons_for(RUN2):
     try:
