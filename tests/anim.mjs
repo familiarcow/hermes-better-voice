@@ -1,5 +1,6 @@
-// Text-animation helpers from desktop/plugin.js: previewWords (which live words get a fresh key = fade in) and
-// insertedSpan (which text in the composer gets the landing glow), plus the 'animations' pref.
+// Text-animation helpers from desktop/plugin.js: previewWords (which live words get a fresh key = fade in),
+// wordKinds (correction cross-fade vs append), unconfirmedFrom (shimmer), insertedSpan (landing glow), the motion
+// tokens, plus the 'animations' pref.
 // Usage: node tests/anim.mjs
 import { readFileSync, writeFileSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -14,7 +15,7 @@ src = src.replace(/^import \{[^}]*\} from 'react\/jsx-runtime'\n/m, 'const jsx=0
 src += '\nexport { sanitize as __sanitize }\n'
 const dir = mkdtempSync(join(tmpdir(), 'bv-anim-'))
 writeFileSync(join(dir, 'plugin.mjs'), src)
-const { previewWords, insertedSpan, casePreviewWord, removeFillers, __sanitize: sanitize } = await import(pathToFileURL(join(dir, 'plugin.mjs')).href)
+const { previewWords, insertedSpan, casePreviewWord, removeFillers, wordKinds, unconfirmedFrom, parseMs, sendFill, MOTION, MOTION_TOKENS, motionCss, __sanitize: sanitize } = await import(pathToFileURL(join(dir, 'plugin.mjs')).href)
 
 let ok = true
 const eq = (name, got, want) => {
@@ -69,6 +70,61 @@ eq('fillers: sentence end kept', removeFillers('We should go, um.'), 'We should 
 
 // glow only when the composer already had text
 eq('land skips an empty composer', /if \(!String\(before \|\| ''\)\.trim\(\)\) return/.test(readFileSync(join(root, 'desktop', 'plugin.js'), 'utf8')), true)
+
+// wordKinds: correction cross-fade vs append
+eq('kinds: first partial all new', wordKinds(null, ['a', 'b']), ['new', 'new'])
+eq('kinds: append', wordKinds(['hello', 'there'], ['hello', 'there', 'general']), ['same', 'same', 'new'])
+eq('kinds: correction only flags the changed word', wordKinds(['hello', 'there', 'general'], ['hello', 'their', 'general', 'kenobi']), ['same', 'changed', 'same', 'new'])
+eq('kinds: shrink', wordKinds(['a', 'b', 'c'], ['a', 'x']), ['same', 'changed'])
+eq('kinds: empty', wordKinds(['a'], []), [])
+// the re-keyed-but-unchanged word ('general' above) gets a fresh key from previewWords, but kind 'same' = no animation
+{
+  const p1 = previewWords(null, 'hello there general')
+  const p2 = previewWords(p1, 'hello their general kenobi')
+  const k = wordKinds(p1.words, p2.words)
+  eq('kinds line up with previewWords fresh tail', k.slice(p2.fresh), ['changed', 'same', 'new'])
+}
+
+// unconfirmedFrom: shimmer on the newest 3 words while recording only
+eq('unconfirmed: last 3 while recording', unconfirmedFrom(10, true), 7)
+eq('unconfirmed: fewer than 3 words', unconfirmedFrom(2, true), 0)
+eq('unconfirmed: none when not recording', unconfirmedFrom(10, false), 10)
+eq('unconfirmed: custom n', unconfirmedFrom(10, true, 5), 5)
+
+// motion tokens
+eq('parseMs ms', parseMs('120ms', 0), 120)
+eq('parseMs s', parseMs(' 1.6s ', 0), 1600)
+eq('parseMs bare', parseMs('32', 0), 32)
+eq('parseMs junk -> fallback', [parseMs('', 7), parseMs('fast', 7), parseMs(undefined, 7)], [7, 7, 7])
+eq('tokens: Hermes fallbacks', [MOTION.fast, MOTION.base, MOTION.slow, MOTION.type, MOTION.stagger, MOTION.land], ['120ms', '180ms', '240ms', '260ms', '32ms', '650ms'])
+eq('tokens: Hermes easing', MOTION.enter, 'cubic-bezier(.2,.8,.2,1)')
+eq('tokens: all durations parse', MOTION_TOKENS.filter(([, , v]) => !v.startsWith('cubic')).every(([, , v]) => parseMs(v, -1) > 0), true)
+const mc = motionCss()
+eq('motionCss: Hermes var with fallback', mc.includes('--lw-fast:var(--portal-motion-fast,120ms)'), true)
+eq('motionCss: constant when Hermes scopes its own', mc.includes('--lw-standard:cubic-bezier(.4,0,.2,1)'), true)
+eq('motionCss: one var per token', (mc.match(/--lw-/g) || []).length, MOTION_TOKENS.length)
+
+// sendFill: eases out, ends exactly at 0/1, monotonic
+eq('sendFill ends', [sendFill(0), sendFill(1), sendFill(-1), sendFill(2)], [0, 1, 0, 1])
+eq('sendFill halfway', sendFill(0.5), 0.625)
+{
+  let mono = true
+  for (let i = 1; i <= 100; i++) mono &&= sendFill(i / 100) >= sendFill((i - 1) / 100)
+  eq('sendFill monotonic', mono, true)
+}
+
+// every animation in the injected CSS runs on the tokens (no stray durations/easings outside MOTION_TOKENS)
+{
+  const plugin = readFileSync(join(root, 'desktop', 'plugin.js'), 'utf8')
+  const css = plugin.slice(plugin.indexOf('style.textContent = `'), plugin.indexOf('document.head.appendChild(style)'))
+  const decls = css.match(/(?:transition|animation)(?:-[a-z]+)?:[^;}]+/g) || []
+  const stray = decls.filter(d => !/:none$/.test(d) && /(\d+m?s\b|cubic-bezier|\bease(-in|-out|-in-out)?\b)/.test(d.replace(/var\(--lw-[a-zA-Z]+\)/g, '')) && !/ 0s linear var\(--lw-slow\)/.test(d))
+  eq('CSS: no hard-coded durations/easings', stray, [])
+  eq('CSS: every animated rule found', decls.length > 15, true)
+  eq('previewSpans uses wordKinds + lw-wc + lw-unconfirmed', /wordKinds\(t\.pv\?\.words/.test(plugin) && plugin.includes("'lw-w lw-wc'") && plugin.includes("' lw-unconfirmed'"), true)
+  eq('Nested takes an open flag (smooth reveal)', (plugin.match(/Nested\('[a-zA-Z]+', p\.[a-zA-Z]+, \[/g) || []).length, 2)
+  eq('no LAND_MS / hard-coded row timeout left', /LAND_MS|\}, 160\)/.test(plugin), false)
+}
 
 console.log(ok ? 'ALL PASS' : 'SOME FAILED')
 process.exit(ok ? 0 : 1)

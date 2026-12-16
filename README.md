@@ -186,7 +186,7 @@ Open **Settings → Plugins → Better Voice** (or `⌘K` → **Better Voice: se
   same rules, can't be the same as the first; **Clear** removes it), plus hold delay. Either trigger starts a take and
   the release of that same trigger stops it; pressing the other one mid-take does nothing.
 - **Feedback:** start/stop sound (`Off`, `Soft sub` default, or `Marimba` with preview), live preview on/off.
-- **Animations** (on by default, Text section): new live words fade in from your accent colour, dictated text glows briefly where it lands in the composer, and dictation rows slide in and out. Always off when macOS *Reduce motion* is on.
+- **Animations** (on by default, Text section): new live words fade in from your accent colour, a corrected word cross-fades in place, the newest not-yet-confirmed words shimmer softly, dictated text glows briefly where it lands in the composer, dictation rows slide in and out, and the mic eases from red to your accent while transcribing. Timing and easing match Hermes Desktop's own motion tokens. Always off when macOS *Reduce motion* is on.
 - **Insertion:** insert style (`space` or `newline`).
 - **Sending:** auto-send after transcribing (off by default), countdown delay, include attachments.
 - **UI:** optionally hide Hermes's stock voice-conversation button (off by default). Recording indicators stay red; other accents follow your Hermes Desktop theme.
@@ -295,7 +295,7 @@ python3 tests/helper.py [--fake] [--launchagent] [--self-remove]   # the laptop 
 node tests/duck_client.mjs               # the desktop client's hold/renew/release sequence and mode choice
 node tests/autosetup.mjs                 # settings status states and when turning the setting on opens setup
 node tests/mic_worklet.mjs               # mic worklet: 2048-sample blocks, PCM conversion unchanged, ScriptProcessor fallback
-node tests/anim.mjs                      # text animations: which live words fade in, which composer text glows
+node tests/anim.mjs                      # text animations + motion tokens: fade-in vs correction, shimmer, glow, no stray timings
 python tests/skill.py                    # the setup skill is registered and matches plugin.js
 python3 tests/no_raw_bridge.py           # plugin.js and the helper never touch Desktop's raw renderer bridge
 ```

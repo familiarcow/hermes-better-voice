@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased (motion polish)
+- **One set of motion tokens, matched to Hermes Desktop:** every animation in the plugin now runs on `--lw-fast/base/slow` (120/180/240 ms), Hermes's type-in timing for live words (260 ms, 32 ms ripple step), its "quick settle" easing `cubic-bezier(.2,.8,.2,1)` and its drawer curves. Each maps to Hermes's own CSS variable (`--portal-motion-*`, `--portal-ease*`), with Hermes's value as the fallback when that variable isn't set (the Classic shell). The landed-text glow now lasts 650 ms (Hermes's title reveal) instead of 800 ms.
+- **Corrections cross-fade:** when the live preview revises a word (not appends one), only that word animates. The old word fades out underneath while the new one fades in with a faint accent flash. Words after it that didn't change no longer replay their fade-in.
+- **Unconfirmed-word shimmer:** while recording, the newest three preview words carry a soft light sweep like Hermes's "Thinking" text (class `lw-unconfirmed`).
+- **Transcribing state:** the composer mic and the row icon ease from recording red to the accent, and the waveform folds back into the mic glyph. Waveform bars glide between levels. The progress bar has a gentle sheen and eases to full without snapping back while the row fades out. The auto-send bar slows into the send.
+- **Settings:** nested rows (Level / Audio control, auto-send Delay) reveal and collapse smoothly when their parent toggle flips.
+- With Animations off, the row icon's mic→waveform morph and the mic colour ease are now also off.
+- Tests: `tests/anim.mjs` covers `wordKinds`, `unconfirmedFrom`, the tokens, `sendFill`, and a lint that no CSS animation uses a hard-coded duration or easing.
+
 ## Unreleased (filler words)
 - **Remove filler words** (Settings → Text, on by default): drops "um", "uh", "erm", "hmm" from the inserted text and the live preview, fixing punctuation and capitals around them. "Like" and "you know" are kept.
 - Live preview capitalises the first word and "I"; the landed-text glow only shows when the text joins existing text.
