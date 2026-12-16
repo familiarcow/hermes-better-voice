@@ -4,8 +4,9 @@ Loaded once per process via sys.modules['_better_voice_engine'] (see get_engine(
 dashboard/plugin_api.py). No network. Local only.
 
 - Take: audio buffer + state machine (recording -> queued -> finalizing -> done / error / cancelled).
-- WorkerPool: up to 2 Moonshine worker processes (worker.py, one stream each). A worker is released as soon
-  as Moonshine's end-of-audio flush returns (<= ~1 s), NOT after the slow turbo pass.
+- Pool: up to 2 preview worker processes, one stream each: sherpa-onnx FastConformer (workers/preview_sherpa.py)
+  or Moonshine (worker.py), picked by _preview_choice(). A worker is released as soon as its end-of-audio flush
+  returns (<= ~1 s), NOT after the final pass.
 - Turbo: one FIFO thread; each take goes to a FinalBackend picked by _final_chain() (config > backends.json profile
   > in-process faster-whisper): SubprocessFinal (a persistent worker in a plugin-owned venv, JSON lines, killed and
   respawned on timeout) or InProcessFasterWhisper (the vendored vendor/local_stt.py), which is also the fallback.
@@ -70,15 +71,44 @@ def _rt():
     return old if (old.exists() and not new.exists()) else new
 
 
-def _preview_arch():
+def _preview_choice():
+    """(backend, model) for the live preview, or ('none', None).
+
+    Priority: stt.better_voice.preview_backend (or preview_engine) > the older preview_model: small|medium|none
+    (= Moonshine at that size, or off) > the profile setup wrote to $RT/backends.json > Moonshine small (the
+    pre-registry default). Only installed engines are used; a configured one that is missing falls through."""
     try:
-        from hermes_cli.config import load_config_readonly
-        # stt.live_whisper = the config key used before the v0.6 rename; still honoured so existing installs keep working.
-        s = (load_config_readonly().get('stt') or {}).get('better_voice') or (load_config_readonly().get('stt') or {}).get('live_whisper') or {}
-        a = s.get('preview_model', 'small')
-        return a if a in ('small', 'medium', 'none') else 'small'
+        bk = _backends()
+        rt = _rt()
+        s = _bv_cfg()
+        b = _cfg_str(s, 'preview_backend', 'preview_engine')
+        m = _cfg_str(s, 'preview_model')
+        if b == 'none' or (b == 'auto' and m == 'none'):
+            return ('none', None)
+        cands = []
+        if b != 'auto':
+            if b in bk.PREVIEW:
+                cands.append((b, m))
+            else:
+                _warn_once('stt.better_voice.preview_backend=%r is not a known engine; using auto', b)
+        elif m in bk.PREVIEW['moonshine']['models']:
+            cands.append(('moonshine', m))
+        prof = (bk.read_manifest(rt).get('profile') or {}).get('preview') or {}
+        if prof.get('backend') == 'none' and not cands:
+            return ('none', None)
+        if prof.get('backend') in bk.PREVIEW:
+            cands.append((prof['backend'], prof.get('model')))
+        cands.append(('moonshine', 'small'))
+        for name, model in cands:
+            e = bk.PREVIEW[name]
+            model = model if model in e['models'] else (m if m in e['models'] else e['default_model'])
+            if bk.installed(rt, 'preview', name, model):
+                return (name, model)
+            if name == b:
+                _warn_once('preview engine %s (%s) is not installed here; falling back', name, model)
+        return ('none', None)
     except Exception:
-        return 'small'
+        return ('moonshine', 'small')
 
 
 _LOCAL = None
@@ -244,10 +274,11 @@ def _stt_prompt():
 
 
 class Worker:
-    """One persistent Moonshine process; serves one take at a time."""
+    """One persistent preview process (Moonshine or sherpa-onnx, same B/A/E protocol); serves one take at a time."""
 
-    def __init__(self, arch):
-        self.arch = arch
+    def __init__(self, backend, model):
+        self.backend, self.model = backend, model
+        self.arch = model  # older name, kept for anything that still reads it
         self.proc = None
         self.take = None          # take currently using (or reserving) this worker
         self.ready = threading.Event()
@@ -259,14 +290,23 @@ class Worker:
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
 
-    def start(self):
+    def command(self):
+        bk = _backends()
         rt = _rt()
-        py, script, models = rt / 'venv' / 'bin' / 'python', rt / 'worker.py', rt / 'models'
-        if not (py.exists() and script.exists() and models.exists()):
+        e = bk.PREVIEW[self.backend]
+        py = bk.venv_python(rt, e['venv'])
+        if self.backend == 'moonshine':
+            script, args = rt / 'worker.py', [str(rt / 'models'), self.model]
+        else:
+            script, args = PLUGIN_DIR / e['worker'], [str(bk.model_dir(rt, 'preview', self.backend, self.model))]
+        if not (py.exists() and script.exists() and bk.model_installed(rt, 'preview', self.backend, self.model)):
             raise RuntimeError('worker runtime missing')
+        return [str(py), '-I', str(script)] + args
+
+    def start(self):
         self.proc = subprocess.Popen(
-            [str(py), '-I', str(script), str(models), self.arch],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+            self.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+            env=_clean_env())
         threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
         if not self.ready.wait(START_TIMEOUT_S):
             self.kill()
@@ -347,16 +387,18 @@ class Pool:
 
     def acquire(self, take):
         """Reserve a ready worker for `take` (spawning one if allowed). Returns a started Worker or None."""
-        arch = _preview_arch()
+        backend, model = _preview_choice()
+        if backend == 'none':
+            return None
         spawn = None
         with self.lock:
             self.workers = [w for w in self.workers if not (w.dead and w.take is None)]
             for w in self.workers:
-                if w.take is None and w.alive() and w.ready.is_set() and w.arch == arch:
+                if w.take is None and w.alive() and w.ready.is_set() and (w.backend, w.model) == (backend, model):
                     w.take = take
                     return w
             if len(self.workers) < self.MAX:
-                spawn = Worker(arch)
+                spawn = Worker(backend, model)
                 spawn.take = take
                 self.workers.append(spawn)
         if spawn is None:
@@ -450,7 +492,7 @@ class Take:
     def _attach(self):
         w = None
         try:
-            if _preview_arch() == 'none':
+            if _preview_choice()[0] == 'none':
                 self.live = False  # live preview disabled in config: final (whisper) text only
                 return
             w = self.e.pool.acquire(self)
@@ -1383,8 +1425,12 @@ class Engine:
             final = chain[0][0] if chain else 'none'
         except Exception:
             final = 'unknown'
+        try:
+            preview = _preview_choice()[0]
+        except Exception:
+            preview = 'unknown'
         return {'ok': True, 'version': VERSION, 'worker': self.pool.status(),
-                'turbo': turbo, 'queue': self.turbo.q.qsize(), 'final': final}
+                'turbo': turbo, 'queue': self.turbo.q.qsize(), 'final': final, 'preview': preview}
 
     # ---- housekeeping ----
     def _sweeper(self):

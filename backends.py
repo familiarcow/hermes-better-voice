@@ -34,6 +34,35 @@ PREVIEW = {
         'platforms': {},              # wheels: macOS 15+ arm64, Linux x64/arm64, Windows x64 (pip decides)
         'licence': 'MIT (code and English streaming models)',
     },
+    'sherpa-fastconformer': {
+        'label': 'sherpa-onnx NeMo FastConformer streaming transducer (CPU)',
+        'venv': 'venv-sherpa',
+        'python': ['3.12', '3.13', '3.14', '3.11', '3.10'],
+        'packages': ['sherpa-onnx==2.0.4', 'sherpa-onnx-core==2.0.4', 'numpy==2.5.5'],
+        'no_deps': [],
+        'worker': 'workers/preview_sherpa.py',
+        'models': {
+            '80ms': {
+                'source': 'archive', 'dir': '80ms-int8',
+                'url': 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/'
+                       'sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8.tar.bz2',
+                'sha256': '7bd33a914e93370a1ba9c2066d9e841bdcad8613fa2a00537c1ae15d851a14d8',
+                'archive_size': 102_813_625,
+                'top': 'sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8',
+                'size': 136_883_520,
+                'files': {
+                    'encoder.int8.onnx': ('8b982c67b45e3b735d3fee49a4fea525b3149b450ba437f4c8a933f4aa6744c0', 131_507_579),
+                    'decoder.int8.onnx': ('76eec598da07c204747a859a723b99077ef0bbdc19ef4b3f51eb43275662475d', 3_955_863),
+                    'joiner.int8.onnx': ('67f4291dc170fd06b3695a8511f5199fd5965ee3c77cfbd59afc10e145f173f2', 1_408_182),
+                    'tokens.txt': ('618dc110fc2213886b52e063ff42329bbdf37a266ca7705184090fa5f39f3131', 11_896),
+                },
+            },
+        },
+        'default_model': '80ms',
+        'languages': ['en'],
+        'platforms': {},              # sherpa-onnx wheels: macOS (arm64 + x86_64), Linux, Windows
+        'licence': 'Apache-2.0 (sherpa-onnx) / CC-BY-4.0 (NVIDIA model)',
+    },
 }
 
 FINAL = {
@@ -94,7 +123,7 @@ FINAL = {
 }
 
 # auto-pick order when the manifest has no usable profile (first installed + supported wins)
-PREVIEW_AUTO_ORDER = ['moonshine']
+PREVIEW_AUTO_ORDER = ['sherpa-fastconformer', 'moonshine']
 FINAL_AUTO_ORDER = ['mlx-whisper', 'faster-whisper']
 
 
