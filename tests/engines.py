@@ -159,14 +159,14 @@ if have_mlx:
     # 3d. a take that blows its cap kills the worker; the next take respawns it
     caps = (m.TURBO_CAP_MIN_S, m.TURBO_CAP_MULT, m.TURBO_CAP_PAD_S)
     e.turbo.backend('mlx-whisper').ensure('large-v3-turbo')
-    pid0 = e.turbo.backend('mlx-whisper').proc.pid
+    proc0 = e.turbo.backend('mlx-whisper').proc   # (with the shared engine .pid is the daemon's: compare the object)
     m.TURBO_CAP_MIN_S, m.TURBO_CAP_MULT, m.TURBO_CAP_PAD_S = 0.05, 0, 0
     t = e.create(f'eng-{RUN}-to'); t.pcm = bytearray(pcm); t.partial = 'preview words'; t.end(); t.done.wait(60); e.forget(t.id)
     m.TURBO_CAP_MIN_S, m.TURBO_CAP_MULT, m.TURBO_CAP_PAD_S = caps
     b = e.turbo.backend('mlx-whisper')
     check('timeout -> preview text, error=timeout, worker killed', t.source == 'preview' and t.error == 'timeout' and not b.alive(), f'{t.source} {t.error} alive={b.alive()}')
     t = take(pcm, 'after')
-    check('next take respawns the worker', t.engine == 'mlx-whisper' and t.text and b.alive() and b.proc.pid != pid0)
+    check('next take respawns the worker', t.engine == 'mlx-whisper' and t.text and b.alive() and b.proc is not proc0)
     check('turbo not reported wedged after a subprocess timeout', e.health()['turbo'] != 'wedged', e.health())
 else:
     print('SKIP mlx-whisper tests (not installed)')

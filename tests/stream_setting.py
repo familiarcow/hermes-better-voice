@@ -58,7 +58,8 @@ app = FastAPI(); app.include_router(api.router, prefix='/api/plugins/better-voic
 c = TestClient(app); B = '/api/plugins/better-voice/engines'
 eng = m.Engine.__new__(m.Engine)  # only create() is exercised: give it what create() touches
 import threading
-eng.lock, eng.takes, eng.turbo = threading.Lock(), {}, types.SimpleNamespace(prewarm=lambda: None)
+eng.lock, eng.takes, eng.turbo = threading.Lock(), {}, types.SimpleNamespace(prewarm=lambda: None, touch=lambda: None)
+eng.pool = types.SimpleNamespace(acquire=lambda take: None)  # take start loads the preview: none here
 
 
 def take_stream():
