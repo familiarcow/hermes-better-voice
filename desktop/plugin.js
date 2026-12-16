@@ -128,6 +128,116 @@ const PENDING = new Set(['recording', 'processing', 'ready', 'inserting'])
 const MIN_TAKE_S = 0.35
 const WARM_MS = 30_000
 const PREROLL_SAMPLES = 8000 // 500 ms @ 16 kHz
+
+// ── mic capture: AudioWorklet (ScriptProcessorNode is deprecated) ──
+// The worklet sees 128-frame render quanta; it gathers them into MIC_CHUNK-frame blocks (the size the old
+// ScriptProcessor delivered) and posts each block to the main thread, which converts it exactly as before.
+// Loaded from a Blob URL: the plugin is one file, and Desktop loads plugins (and its own Gemini mic worklet) from blob:.
+export const MIC_CHUNK = 2048
+export const MIC_WORKLET = 'better-voice-mic'
+export const MIC_WORKLET_SOURCE = `
+class BetterVoiceMic extends AudioWorkletProcessor {
+  constructor() {
+    super()
+    this.buf = new Float32Array(${MIC_CHUNK})
+    this.off = 0
+    this.port.onmessage = e => { if (e.data === 'stop') this.done = true }
+  }
+  process(inputs) {
+    if (this.done) return false
+    const ch = inputs[0] && inputs[0][0]
+    if (!ch) return true
+    let i = 0
+    while (i < ch.length) {
+      const take = Math.min(ch.length - i, this.buf.length - this.off)
+      this.buf.set(ch.subarray(i, i + take), this.off)
+      this.off += take
+      i += take
+      if (this.off === this.buf.length) {
+        const full = this.buf
+        this.buf = new Float32Array(${MIC_CHUNK})
+        this.off = 0
+        this.port.postMessage(full, [full.buffer])
+      }
+    }
+    return true
+  }
+}
+registerProcessor('${MIC_WORKLET}', BetterVoiceMic)
+`
+
+// Float32 [-1, 1] at inRate -> Int16 at 16 kHz. 16 kHz context normally; linear decimation if the browser
+// ignored the requested rate.
+export const toInt16 = (f32, inRate) => {
+  let src = f32
+  if (inRate !== 16000) {
+    const ratio = inRate / 16000
+    const n = Math.floor(f32.length / ratio)
+    src = new Float32Array(n)
+    for (let i = 0; i < n; i++) {
+      const p = i * ratio
+      const j = Math.floor(p)
+      const frac = p - j
+      src[i] = f32[j] * (1 - frac) + (f32[j + 1] ?? f32[j]) * frac
+    }
+  }
+  const out = new Int16Array(src.length)
+  for (let i = 0; i < src.length; i++) {
+    const v = Math.max(-1, Math.min(1, src[i]))
+    out[i] = v < 0 ? v * 0x8000 : v * 0x7fff
+  }
+  return out
+}
+
+// Build the capture node: AudioWorkletNode when the context supports it, else the old ScriptProcessor.
+// onBlock(Float32Array) gets MIC_CHUNK frames per call either way. Returns { node, stop } — stop() silences
+// the callback, tells the worklet to end, and disconnects.
+export const createMicNode = async (ac, onBlock) => {
+  if (ac.audioWorklet?.addModule && typeof AudioWorkletNode === 'function') {
+    const url = URL.createObjectURL(new Blob([MIC_WORKLET_SOURCE], { type: 'text/javascript' }))
+    try {
+      await ac.audioWorklet.addModule(url)
+      const node = new AudioWorkletNode(ac, MIC_WORKLET, {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
+        channelCount: 1,
+        channelCountMode: 'explicit'
+      })
+      node.port.onmessage = e => {
+        if (e.data instanceof Float32Array) onBlock(e.data)
+      }
+      return {
+        node,
+        kind: 'worklet',
+        stop: () => {
+          node.port.onmessage = null
+          try {
+            node.port.postMessage('stop')
+            node.port.close()
+          } catch {
+            /* ignore */
+          }
+          node.disconnect()
+        }
+      }
+    } catch {
+      /* fall through to ScriptProcessor */
+    } finally {
+      URL.revokeObjectURL(url)
+    }
+  }
+  const node = ac.createScriptProcessor(MIC_CHUNK, 1, 1)
+  node.onaudioprocess = e => onBlock(e.inputBuffer.getChannelData(0))
+  return {
+    node,
+    kind: 'script',
+    stop: () => {
+      node.onaudioprocess = null
+      node.disconnect()
+    }
+  }
+}
 const SEND_EVERY_MS = 250
 const GIVE_UP_MS = 10 * 60_000
 const COMPOSER = '[data-composer-target]' // chat surface (app/chat/index.tsx:759)
@@ -528,7 +638,7 @@ export default {
     })
 
     // ── microphone: one stream, warm for WARM_MS after the last take ──
-    let mic = null // { stream, ac, an, proc, ring: Int16Array[], ringN }
+    let mic = null // { stream, ac, an, proc: { node, kind, stop }, ring: Int16Array[], ringN }
     let micOpening = null
     let warmTimer = 0
     let raf = 0
@@ -543,8 +653,7 @@ export default {
       micOpening = null
       if (!m) return
       try {
-        m.proc.onaudioprocess = null
-        m.proc.disconnect()
+        m.proc.stop()
         m.stream.getTracks().forEach(t => t.stop())
         m.ac.close().catch(() => {})
       } catch {
@@ -552,32 +661,9 @@ export default {
       }
     }
 
-    const toInt16 = (f32, inRate) => {
-      // 16 kHz context normally; linear decimation if the browser ignored the requested rate.
-      let src = f32
-      if (inRate !== 16000) {
-        const ratio = inRate / 16000
-        const n = Math.floor(f32.length / ratio)
-        src = new Float32Array(n)
-        for (let i = 0; i < n; i++) {
-          const p = i * ratio
-          const j = Math.floor(p)
-          const frac = p - j
-          src[i] = f32[j] * (1 - frac) + (f32[j + 1] ?? f32[j]) * frac
-        }
-      }
-      const out = new Int16Array(src.length)
-      for (let i = 0; i < src.length; i++) {
-        const v = Math.max(-1, Math.min(1, src[i]))
-        out[i] = v < 0 ? v * 0x8000 : v * 0x7fff
-      }
-      return out
-    }
-
-    const onAudio = e => {
-      const m = mic
-      if (!m) return
-      const pcm = toInt16(e.inputBuffer.getChannelData(0), m.ac.sampleRate)
+    const onAudio = (m, f32) => {
+      if (mic !== m) return
+      const pcm = toInt16(f32, m.ac.sampleRate)
       // pre-roll ring (last ~500 ms) so a hold threshold never clips the first word
       m.ring.push(pcm)
       m.ringN += pcm.length
@@ -608,16 +694,21 @@ export default {
         const src = ac.createMediaStreamSource(stream)
         const an = ac.createAnalyser()
         an.fftSize = 512
-        const proc = ac.createScriptProcessor(2048, 1, 1)
+        const m = { stream, ac, an, proc: null, ring: [], ringN: 0 }
+        try {
+          m.proc = await createMicNode(ac, f32 => onAudio(m, f32))
+        } catch (err) {
+          stream.getTracks().forEach(t => t.stop())
+          ac.close().catch(() => {})
+          throw err
+        }
         const mute = ac.createGain()
         mute.gain.value = 0
         src.connect(an)
-        src.connect(proc)
-        proc.connect(mute)
+        src.connect(m.proc.node)
+        m.proc.node.connect(mute)
         mute.connect(ac.destination)
-        const m = { stream, ac, an, proc, ring: [], ringN: 0 }
         mic = m
-        proc.onaudioprocess = onAudio
         stream.getAudioTracks().forEach(t => {
           t.onended = () => {
             if (mic === m) {
