@@ -759,6 +759,26 @@ export function streamView(report) {
     note = `Automatic: ${s.effective ? 'on' : 'off'} now` + (s.final_engine ? `, because the final engine is ${engineName(s.final_engine)}.` : '.')
   return { value, note, effective: !!s.effective }
 }
+// Settings → Engines → "Unload when idle" from report.idle ({saved, effective, overridden_by}; minutes, 0 = keep
+// loaded). value = the saved choice; note = the config override when there is one.
+export const IDLE_CHOICES = [
+  { id: '5', label: '5 min' },
+  { id: '10', label: '10 min' },
+  { id: '30', label: '30 min' },
+  { id: '0', label: 'Keep loaded' }
+]
+export function idleView(report) {
+  const s = report && report.idle
+  if (!s) return null
+  const value = IDLE_CHOICES.some(c => c.id === String(s.saved)) ? String(s.saved) : '10'
+  const over = (s.overridden_by || []).map(x => `stt.better_voice.${x}`)
+  const eff = Number(s.effective)
+  const now = eff > 0 ? `they unload after ${eff} min` : 'they stay loaded'
+  const note = over.length
+    ? `Your Hermes config sets ${over.join(', ')}, which wins over this choice (${now}). Remove that line to let this setting decide.`
+    : ''
+  return { value, note }
+}
 // "Last take" line from report.last ({preview, final, fallback, source, error}), or '' before any dictation.
 export function lastTakeText(last) {
   if (!last || !last.at) return ''
@@ -3529,7 +3549,8 @@ export default {
       preview_not_installed: 'That preview engine is not installed.',
       final_not_installed: 'That final engine is not installed.',
       manifest_unreadable: "Couldn't read Better Voice's backends.json; run setup_runtime.py --check.",
-      bad_transcribe_while_recording: "Couldn't save that choice."
+      bad_transcribe_while_recording: "Couldn't save that choice.",
+      bad_idle_unload_minutes: "Couldn't save that choice."
     }
     function EngineCommand({ command }) {
       const [copied, setCopied] = useState(false)
@@ -3631,6 +3652,7 @@ export default {
         return jsx('div', { className: 'py-2 text-xs text-muted-foreground', children: err || 'Checking engines…' })
       const last = lastTakeText(report.last)
       const sv = streamView(report)
+      const iv = idleView(report)
       return jsxs('div', {
         children: [
           jsx(EnginePick, {
@@ -3675,6 +3697,31 @@ export default {
                   }),
                   sv.note
                     ? jsx('div', { key: 'note', className: '-mt-1 mb-2 text-xs text-muted-foreground', children: sv.note })
+                    : null
+                ]
+              })
+            : null,
+          iv
+            ? jsxs('div', {
+                key: 'idle',
+                children: [
+                  jsx(ListRow, {
+                    key: 'row',
+                    title: 'Unload when idle',
+                    description:
+                      'The speech models load when you start dictating and are let go after this long without one, ' +
+                      'freeing about 2.5 GB. Loading again takes about a second, while you talk. All your Hermes ' +
+                      'profiles share one copy; it stays loaded while any of them still wants it.',
+                    action: jsx(SegmentedControl, {
+                      value: iv.value,
+                      options: IDLE_CHOICES,
+                      onChange: v => {
+                        if (!busy && v !== iv.value) onPick('idle_unload_minutes', v)
+                      }
+                    })
+                  }),
+                  iv.note
+                    ? jsx('div', { key: 'note', className: '-mt-1 mb-2 text-xs text-muted-foreground', children: iv.note })
                     : null
                 ]
               })
