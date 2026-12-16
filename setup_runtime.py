@@ -14,7 +14,8 @@
     python3 setup_runtime.py --final large-v3-turbo|small.en|base.en # (older flag) a faster-whisper model
 
 What it does (all under $HERMES_HOME, default ~/.hermes; the runtime dir is better-voice/, or live-whisper/ on
-installs from before the rename):
+installs from before the rename). On Windows, Hermes's folder is %LOCALAPPDATA%\\hermes: set HERMES_HOME to it first
+(see docs/SETUP.md):
   - each engine gets its own virtualenv in the runtime dir (venv = Moonshine, venv-sherpa, venv-mlx) with exact
     package pins from backends.py;
   - model files are downloaded once and checked against the sha256 pinned in backends.py (archives are unpacked
@@ -535,7 +536,7 @@ def explain(m, lang, preview, final):
     fin, model = final
     if fin == 'mlx-whisper':
         out.append('Final text: Whisper large-v3-turbo on the Mac\'s GPU (mlx-whisper). About 0.3-0.4 s after you stop '
-                   'for takes up to ~12 s, ~0.8 s at 35 s (measured on an M6; older chips are slower).')
+                   'for takes up to ~12 s, ~1 s at 35 s (measured on an M6; older chips are slower).')
         if model == 'large-v3-turbo-q4':
             out.append(f'This Mac has {m["ram_gb"]:g} GB of RAM, so setup picks the 4-bit model (0.46 GB instead of '
                        '1.6 GB, about 1.1 GB of memory in use instead of 2.2 GB). Same speed; its accuracy was only '
@@ -613,7 +614,8 @@ def hermes_steps(m, preview, final, language=None):
         steps.append({'what': 'final engine', 'cmd': None, 'state': 'blocked',
                       'note': 'Hermes can\'t install faster-whisper on this machine (no Intel-Mac / Windows-on-ARM '
                               'wheels), and the GPU engine needs Apple Silicon. Better Voice has no final engine here '
-                              'yet, so setup leaves Hermes\'s speech-to-text as it is.'})
+                              'yet, so setup leaves Hermes\'s speech-to-text as it is. docs/SETUP.md in the plugin '
+                              'folder lists what to use instead.'})
         return steps
     if final[0] == 'faster-whisper':
         steps.append({'what': 'faster-whisper in Hermes\'s own Python (Hermes\'s local Whisper extra)',
@@ -670,7 +672,7 @@ def apply_hermes_steps(steps):
 def desktop_next_steps():
     return ('\nNext: the Desktop half (where you use Hermes Desktop)\n'
             '  - Same computer as Hermes: open Hermes Desktop > Capabilities > Plugins, click Rescan, turn on\n'
-            '    Better Voice, then Cmd+K > "Reload desktop plugins".\n'
+            '    Better Voice, then Cmd+K (Ctrl+K on Windows/Linux) > "Reload desktop plugins".\n'
             '  - Hermes Desktop on another computer: there, Capabilities > Plugins > Install from Git >\n'
             f'    {REPO}, with Desktop checked. Nothing else to install on that computer.\n'
             '  Then hold Space in the composer and talk. Settings > Plugins > Better Voice > Engines shows what is in use.')
@@ -785,7 +787,7 @@ def main():
             return
         if no_final:
             sys.exit('\nStopped before downloading anything: Better Voice has no final engine for this machine yet '
-                     '(see above). Nothing was changed.')
+                     '(see above). Nothing was changed. docs/SETUP.md lists what to use instead.')
 
         print()
         for k, n, mo in todo:

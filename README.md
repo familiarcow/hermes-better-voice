@@ -16,13 +16,18 @@ Setup looks at your machine, tells you what it picked and why, downloads those e
 enables the plugin and points Hermes's speech-to-text at it. Add `--dry-run` first to see the plan without
 downloading or changing anything. It is safe to run again.
 
+**Not on an Apple Silicon Mac?** Read **[docs/SETUP.md](docs/SETUP.md)** first. It has one path per kind of computer
+(Intel Mac, Windows, Windows on ARM, Linux, Linux ARM, Hermes on another computer), what works there, and what to
+use when it doesn't. Better Voice has only been tested on Apple Silicon; Windows needs a few extra steps today, and
+Intel Macs and Windows on ARM have no engine yet.
+
 Prefer to be walked through it? Enable the plugin (`hermes plugins enable better-voice`) and tell Hermes
 **"set up Better Voice"**. The `better-voice-setup` skill runs the same setup, explains the engine choice and asks
 before downloading.
 
 Then, in Hermes Desktop:
 - **Same computer as Hermes:** Capabilities → Plugins → **Rescan**, turn on **Better Voice**, then ⌘K →
-  **Reload desktop plugins**.
+  **Reload desktop plugins** (Ctrl+K on Windows and Linux).
 - **Hermes runs on another computer:** on the computer with Hermes Desktop, Capabilities → Plugins →
   **Install from Git** → `FamiliarCow/hermes-better-voice` with **Desktop** checked. Nothing else to install there.
 
@@ -41,6 +46,9 @@ Hold **Space** in the composer and speak. Let go to finish, or press **Esc** to 
 - **Insert at the cursor or over a selection.** Short fixes drop the trailing period and match capitalisation.
   Replacements never auto-send.
 - **Send when it lands.** Press `Enter` during a take to send once the text arrives, or turn on auto-send.
+- **Takes stay in their chat.** Switch chats while recording and that take is dropped; switch while it's transcribing
+  and it lands in the chat you dictated it in. An auto-send that was already counting down still goes to that chat,
+  never the one on screen ([details](docs/SETUP.md#switching-chats-while-dictating)).
 - **Nothing gets lost.** `✕` cancels a take with Undo; unfinished takes survive a crash
   (⌘K → **Better Voice: restore recent dictations** / **retry failed dictations**).
 - **Your trigger.** Hold `Space`, any other key or a mouse button (plus an optional second trigger), or the mic button.
@@ -91,8 +99,8 @@ using it even if the config key is later removed.
 | Apple Silicon Mac, macOS 14+, 8 GB or less | sherpa-onnx FastConformer | Whisper large-v3-turbo 4-bit (`mlx-whisper`, 0.46 GB) | **Measured** (M6): 0.24–0.31 s, 0.72 s at 35 s. Base M1/M2: ~0.5–1.5 s (estimate). |
 | Apple Silicon Mac, macOS 13 or older | sherpa-onnx FastConformer | Whisper large-v3-turbo on the CPU (`faster-whisper`) | ~4 s per take (**measured** on an M6's CPU). Updating to macOS 14+ and re-running setup gives you the GPU engine. |
 | Linux or Windows (x64), NVIDIA GPU | sherpa-onnx FastConformer | Whisper large-v3-turbo with `faster-whisper`, on the GPU automatically | ~0.2–0.6 s on a recent card (**estimate**, not tested). |
-| Linux or Windows, CPU only | sherpa-onnx FastConformer | Whisper large-v3-turbo with `faster-whisper` on the CPU | ~4 s on a fast CPU; 5–15 s on older or laptop CPUs (**estimate**). |
-| Intel Mac, Windows on ARM | — | **None yet.** Hermes can't install `faster-whisper` there and the GPU engine needs Apple Silicon. | Setup says so and stops without changing anything. |
+| Linux (x64 or ARM) or Windows x64, CPU only | sherpa-onnx FastConformer | Whisper large-v3-turbo with `faster-whisper` on the CPU | ~4 s on a fast CPU; 5–15 s on older or laptop CPUs; much slower on small ARM boards (**estimate**, not tested). |
+| Intel Mac, Windows on ARM | — | **None yet.** Hermes can't install `faster-whisper` there and the GPU engine needs Apple Silicon. | Setup says so and stops without changing anything. [docs/SETUP.md](docs/SETUP.md) lists what to use instead. |
 
 - **Language other than English:** no live preview (every preview engine is English-only). The final text works in
   ~100 languages. Text appears when you stop.
@@ -112,7 +120,7 @@ Setup's pick is right for most people. Change it if one of these fits you:
 | have an Apple Silicon Mac | Keep the pick: `mlx-whisper` + sherpa preview | Nothing to do. |
 | are low on memory (8 GB, lots of apps open) | 4-bit final model; or no live preview | `--final mlx-whisper:large-v3-turbo-q4` (Mac) · `--preview none`. On Macs with 16 GB or less the final engine also unloads after 10 idle minutes. |
 | dictate in another language | Your language; no live preview | `--language de` (setup does the rest). |
-| are on Linux / Windows / an older Mac without a GPU | Keep the pick for accuracy (~4 s); for speed in English, a smaller model | `--final faster-whisper:small.en` (faster, less accurate; English only). Turn on **Transcribe while recording** so long takes don't wait for the whole take. |
+| are on Linux / Windows / an Apple Silicon Mac on macOS 13 | Keep the pick for accuracy (~4 s); for speed in English, a smaller model | `--final faster-whisper:small.en` (faster, less accurate; English only). Turn on **Transcribe while recording** so long takes don't wait for the whole take. |
 | have an NVIDIA GPU | Keep the pick; it uses the GPU | Nothing to do. If it runs on the CPU anyway: `hermes config set stt.local.device cuda` (needs CUDA 12 libraries). |
 | care most about battery life / a quiet machine | No live preview, and transcribe-while-recording Off | `--preview none`, then Settings → Engines → **Transcribe while recording: Off**. Nothing runs while you talk, only a short burst when you stop. |
 | want punctuation in the live words | Moonshine preview | `--preview moonshine` (about one CPU core; not on Intel Macs or macOS 14). |
@@ -255,7 +263,7 @@ If the helper hears nothing from Better Voice for 30 days, it removes itself.
 Both halves are needed. If the Hermes half is disabled (for example after a Hermes upgrade), the dictation row shows
 the command to turn it back on.
 
-**One shared engine for every Hermes profile.** Hermes runs a second profile's plugin in that profile's own process,
+**One shared engine for every Hermes profile** (Mac and Linux; on Windows each profile runs its own). Hermes runs a second profile's plugin in that profile's own process,
 which used to mean a second copy of the models. Now the model processes (live preview and `mlx-whisper`) run in one
 small background engine per user (`shared_engine.py`, about 15 MB itself), reached over a private socket in
 `~/.hermes/better-voice/run/` (`~/.hermes/live-whisper/run/` on older installs). The first profile that needs it
@@ -306,7 +314,7 @@ The shared engine is only an engine: it holds no profile's data and cannot list 
     controls still work.
   - Auto-send with attachments falls back to text-only if the agent is busy and the Send button is disabled.
   - Undo after `✕` restores the dictation but not a queued send.
-  - Tested on Apple Silicon Macs only.
+  - Tested on Apple Silicon Macs only. See [docs/SETUP.md](docs/SETUP.md) for other computers.
 
 ## Uninstall
 
@@ -324,6 +332,7 @@ To pause Better Voice instead: `hermes plugins disable better-voice`.
 
 ```bash
 python3 tests/setup_onboard.py                          # one-step setup: picks per machine, dry run, Hermes steps (stubbed)
+python3 tests/setup_doc.py                              # docs/SETUP.md: a section per computer, links, labels, matches setup's output
 python tests/skill.py                                   # both skills registered; helper paths match plugin.js
 python tests/smoke.py your.wav                          # the configured/auto engine pair (16 kHz mono, ~10 s)
 python tests/smoke.py --final faster-whisper your.wav   # the in-process fallback engine

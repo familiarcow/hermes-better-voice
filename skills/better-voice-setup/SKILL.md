@@ -20,6 +20,12 @@ If the plugin lives somewhere else, find it with `ls -d ~/.hermes/plugins/*/setu
 `plugin.yaml` says `name: better-voice`. Use `python3` (3.10 or newer; on a Mac with only the system Python 3.9 the
 script finds a newer one itself, or tells you what to install).
 
+The plugin's `docs/SETUP.md` has one section per kind of computer (what works, exact steps, fallbacks). Read the
+matching section before you start on anything other than an Apple Silicon Mac; only Apple Silicon has been tested.
+**On Windows** Hermes's folder is `%LOCALAPPDATA%\hermes`, not `~/.hermes`: set `HERMES_HOME` to the folder that
+`hermes config path` is in before every setup command, use `py` (or `python`) instead of `python3`, and follow that
+section's step for downloading the Whisper model first (setup's own download of it fails on Windows today).
+
 ## Steps
 1. **Language.** Ask which language they dictate in, unless they already said it or
    `hermes config get stt.language` prints one. Pass it as `--language en` (or `de`, `fr`, ...). Without it, every
@@ -36,7 +42,9 @@ script finds a newer one itself, or tells you what to install).
    Then **ask before downloading**: "OK to download about N GB and set this up?" Wait for a yes.
    - If the plan says everything is already set up, say so, skip the download question, and go to step 5.
    - If it says Better Voice has no final engine on this machine (Intel Mac, Windows on ARM), stop. Say so plainly;
-     don't try to install faster-whisper some other way.
+     don't try to install faster-whisper some other way. Offer the options from that machine's section of
+     `docs/SETUP.md` (Hermes on another computer, Hermes's own speech-to-text), and don't change `stt.provider`
+     unless they choose one.
 4. **Run** the same command without `--dry-run`. It can take a few minutes (pip installs, then up to ~1.8 GB of
    models). If it fails, quote its last error line. "No internet or a blocked download" means: fix that and run the
    same command again; finished parts are reused.
@@ -62,7 +70,8 @@ Only if the user asks, or step 3 shows a poor fit. Recommendations:
 - **NVIDIA GPU:** keep the pick; faster-whisper uses CUDA automatically when Hermes can see the GPU.
 - **Battery / quietest:** `--preview none`, plus Settings → Engines → Transcribe while recording: **Off** (then
   nothing runs while they talk).
-- **Punctuated live preview:** `--preview moonshine` (about one CPU core; not on Intel Macs or macOS 14).
+- **Punctuated live preview:** `--preview moonshine` (about one CPU core; not on Intel Macs or macOS 14; avoid on
+  Windows, where its setup needs symbolic-link permission).
 Re-run setup with those flags (dry run first, then ask). Engines already installed can also be switched without
 downloads in Settings → Plugins → Better Voice → Engines.
 
