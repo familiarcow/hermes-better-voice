@@ -19,8 +19,10 @@
  *  - Results that finished while the app was closed are offered via ⌘K → "Better Voice: restore recent dictations".
  *  - Only sends a message when you press Enter during a take, or with auto-send on. Replaces hold-to-talk +
  *    voice-hud (remove those; they would conflict).
- *  - Animations (Settings → Text, on by default; off under prefers-reduced-motion): new live words fade in from the
- *    accent, landed text glows briefly in the composer (CSS Custom Highlight API: no DOM change), rows slide in/out.
+ *  - Animations (Settings → Text, on by default; off under prefers-reduced-motion), all on one set of motion tokens
+ *    taken from Hermes Desktop (MOTION_TOKENS): new live words fade in from the accent, corrected words cross-fade in
+ *    place, the newest unconfirmed words shimmer, landed text glows briefly in the composer (CSS Custom Highlight API:
+ *    no DOM change), rows slide in/out, the mic eases red -> accent while transcribing, nested settings reveal.
  *  - If the backend is unreachable, this plugin stops intercepting and the stock mic works as usual.
  *  - Optional (macOS, off by default): lower other audio while dictating, to a % of the current volume. Same computer:
  *    the plugin's /duck routes; gateway elsewhere: a 127.0.0.1 helper set up from Settings (see createDucker).
@@ -112,8 +114,46 @@ export function removeFillers(text) {
   return out.join(' ')
 }
 
-const LAND_STEPS = 10 // landed-text highlight: colour steps over LAND_MS
-const LAND_MS = 800
+const LAND_STEPS = 10 // landed-text highlight: colour steps over the 'land' duration (see MOTION)
+
+// ── motion tokens: ONE set for every animation in the plugin, taken from Hermes Desktop ──
+// Hermes defines its motion tokens in apps/desktop/src/app/redesign/tokens/motion.css on :root[data-shell='portal']
+// (the Portal shell only), so each of ours is var(--hermes-token, <Hermes's own value>): Portal users get Hermes's
+// live values, Classic users get the same numbers as fallbacks. CSS reads ours as var(--lw-<name>); JS-driven motion
+// (progress finish, landed glow, row removal, ripple) reads the same values through motionMs().
+// [our name, Hermes variable, fallback]
+export const MOTION_TOKENS = [
+  ['fast', '--portal-motion-fast', '120ms'], // hover/state colour, waveform glide, exits
+  ['base', '--portal-motion-base', '180ms'], // disclosures, reveals, row enter
+  ['slow', '--portal-motion-slow', '240ms'], // drawers, decorative fades
+  ['type', '--portal-motion-type-in', '260ms'], // one live word arriving (Hermes's type-in)
+  ['stagger', '--portal-motion-type-in-step', '32ms'], // ripple step between new words
+  ['land', '--portal-motion-title-reveal', '650ms'], // landed-text glow in the composer
+  ['beat', '', '70ms'], // short hold before a collapse / a content fade (Hermes status-stack/drawer.css collapse delay)
+  ['shimmer', '', '1.6s'], // one sheen sweep (Hermes's --overview-shimmer-duration / tw-shimmer default; scoped there, so a constant)
+  ['enter', '--portal-ease', 'cubic-bezier(.2,.8,.2,1)'], // Hermes's "one easing (a quick settle)"
+  ['exit', '', 'cubic-bezier(.4,0,.7,.2)'], // Hermes --hud-ease-exit (scoped to its HUD, so a constant): accelerates away
+  ['standard', '', 'cubic-bezier(.4,0,.2,1)'], // Hermes status-drawer collapse / Tailwind ease-in-out
+  ['typeEase', '--portal-ease-type-in', 'cubic-bezier(.2,.7,.2,1)'], // Hermes type-in
+  ['open', '', 'cubic-bezier(.16,1,.3,1)'] // Hermes status-drawer open / enter animations
+]
+export const MOTION = Object.fromEntries(MOTION_TOKENS.map(([k, , v]) => [k, v]))
+// the :root block that defines --lw-<name> for every token
+export function motionCss() {
+  return ':root{' + MOTION_TOKENS.map(([k, h, v]) => `--lw-${k}:${h ? `var(${h},${v})` : v}`).join(';') + '}'
+}
+// "150ms" / ".2s" / "200" -> ms (NaN-safe: the fallback when unparsable)
+export function parseMs(v, fallback) {
+  const m = /^\s*(-?[\d.]+)\s*(ms|s)?\s*$/.exec(String(v ?? ''))
+  if (!m || !Number.isFinite(Number(m[1]))) return fallback
+  return Math.round(Number(m[1]) * (m[2] === 's' ? 1000 : 1))
+}
+// Auto-send bar fill for linear time t in [0, 1]: half linear, half quadratic ease-out, so the countdown still
+// reads as time (62.5% at the halfway point) but slows into the send instead of hitting the end at full speed.
+export const sendFill = t => {
+  const x = Math.max(0, Math.min(1, Number(t) || 0))
+  return 0.5 * x + 0.5 * (1 - (1 - x) * (1 - x))
+}
 
 // ── hold-to-talk trigger: only keys/buttons that never type text ──
 const MOD_CODES = ['ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight']
@@ -213,6 +253,17 @@ export function previewWords(prev, text) {
   const keys = p.keys.slice(0, i)
   for (let k = i; k < words.length; k++) keys.push(next++)
   return { words, keys, next, fresh: i }
+}
+// How each word of the live preview changed since the last partial, by position: 'same' (unchanged; no animation),
+// 'changed' (a different word now sits where one was: the correction cross-fade, old word fading out under the new),
+// 'new' (appended past the old end: the normal fade-in). prevWords/words: arrays of words.
+export function wordKinds(prevWords, words) {
+  const p = prevWords || []
+  return (words || []).map((w, i) => (i >= p.length ? 'new' : p[i] === w ? 'same' : 'changed'))
+}
+// The newest `n` words while recording are the ones the fast preview model may still revise: [from, words.length).
+export function unconfirmedFrom(count, recording, n = 3) {
+  return recording ? Math.max(0, count - n) : count
 }
 // The span a single insert added: text offsets [start, end) in `after`, trimmed of surrounding whitespace, or
 // null when nothing visible was added. `at` = { start, length } when the caller knows exactly what it typed where
@@ -639,69 +690,133 @@ export default {
     const style = document.createElement('style')
     style.dataset.plugin = ID
     style.textContent = `
+      /* Motion tokens (see MOTION_TOKENS): every duration/easing below is one of these. */
+      ${motionCss()}
       html[data-lw="recording"] button[data-lw-mic]{color:#ef4444 !important;box-shadow:none !important}
+      /* transcribing: the mic eases from recording red to the accent, then back to its normal colour when done */
+      html[data-lw="busy"] button[data-lw-mic]{color:var(--ui-accent,var(--color-primary)) !important}
+      button[data-lw-mic]{transition:color var(--lw-base) var(--lw-standard),opacity var(--lw-fast) var(--lw-standard)}
       /* Mic -> waveform morph. The mic glyph shrinks into its capsule while five bars split out of the same
          spot and spread into a waveform; each bar pair follows its own frequency band of your voice
-         (centre = lows, inner = mids, outer = highs: sibilants flick the outer bars). Stop reverses it. */
-      button[data-lw-mic] svg{transform-origin:50% 33%;transition:scale .26s cubic-bezier(.2,.8,.2,1),opacity .18s ease}
+         (centre = lows, inner = mids, outer = highs: sibilants flick the outer bars). Stop reverses it.
+         Bar heights glide between meter readings (a short transition re-targeted every frame), never step. */
+      button[data-lw-mic] svg{transform-origin:50% 33%;transition:scale var(--lw-slow) var(--lw-enter),opacity var(--lw-fast) var(--lw-standard)}
       html[data-lw="recording"] button[data-lw-mic] svg{scale:.25;opacity:0}
       .lw-wave{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;gap:var(--lw-gap);pointer-events:none;--lw-bw:2px;--lw-gap:2px;--lw-bh:15px}
       .lw-wave>i{display:block;flex:none;width:var(--lw-bw);height:calc(var(--lw-bh) * .55);border-radius:9999px;background:currentColor;
         --lw-in:calc((2 - var(--k)) * (var(--lw-bw) + var(--lw-gap)));
         translate:var(--lw-in) -3px;opacity:0;
-        transition:translate .3s cubic-bezier(.2,.8,.2,1),opacity .16s ease,height 80ms linear}
+        transition:translate var(--lw-slow) var(--lw-enter),opacity var(--lw-fast) var(--lw-standard),height var(--lw-fast) var(--lw-enter)}
       .lw-wave>i:nth-child(1){--k:0;--lw-v:var(--lw-b2,0)}
       .lw-wave>i:nth-child(2){--k:1;--lw-v:var(--lw-b1,0)}
       .lw-wave>i:nth-child(3){--k:2;--lw-v:var(--lw-b0,0)}
       .lw-wave>i:nth-child(4){--k:3;--lw-v:var(--lw-b1,0)}
       .lw-wave>i:nth-child(5){--k:4;--lw-v:var(--lw-b2,0)}
       html[data-lw="recording"] button[data-lw-mic] .lw-wave>i,.lw-ic .lw-wave>i{translate:0 0;opacity:1;height:calc(var(--lw-bw) + (var(--lw-bh) - var(--lw-bw)) * var(--lw-v))}
-      /* the bar's own icon mounts already recording, so it plays the same morph once on mount */
-      .lw-ic{position:relative;color:#ef4444;background:rgba(239,68,68,.14)}
+      /* the bar's own icon mounts already recording, so it plays the same morph once on mount; when the take moves
+         to transcribing (.lw-busy) it eases red -> accent and cross-fades back: bars fold in, the mic glyph returns */
+      .lw-ic{position:relative;color:#ef4444;background:rgba(239,68,68,.14);transition:color var(--lw-base) var(--lw-standard),background-color var(--lw-base) var(--lw-standard)}
+      .lw-ic.lw-busy{color:var(--ui-accent,var(--color-primary));background:color-mix(in srgb,var(--ui-accent,var(--color-primary)) 14%,transparent)}
       .lw-ic .lw-wave{--lw-bw:1.5px;--lw-gap:1.5px;--lw-bh:11px}
-      .lw-ic svg{animation:lw-mic-out .26s cubic-bezier(.2,.8,.2,1) forwards;transform-origin:50% 33%}
-      .lw-ic .lw-wave>i{animation:lw-bar-in .3s cubic-bezier(.2,.8,.2,1) backwards}
+      .lw-ic svg{animation:lw-mic-out var(--lw-slow) var(--lw-enter) forwards;transform-origin:50% 33%}
+      .lw-ic .lw-wave>i{animation:lw-bar-in var(--lw-slow) var(--lw-enter) backwards}
+      .lw-ic.lw-busy svg{animation:lw-mic-in var(--lw-slow) var(--lw-enter) both}
+      .lw-ic.lw-busy .lw-wave>i{animation:lw-bar-out var(--lw-fast) var(--lw-exit) forwards}
       @keyframes lw-mic-out{from{scale:1;opacity:1}to{scale:.25;opacity:0}}
+      @keyframes lw-mic-in{from{scale:.25;opacity:0}to{scale:1;opacity:1}}
       @keyframes lw-bar-in{from{translate:var(--lw-in) -2px;opacity:0}}
+      @keyframes lw-bar-out{to{translate:var(--lw-in) -2px;opacity:0}}
       @media (prefers-reduced-motion:reduce){
+        button[data-lw-mic],.lw-ic{transition:none}
         button[data-lw-mic] svg,.lw-wave>i{transition:none}
         .lw-ic svg{animation:none;opacity:0}
         .lw-ic .lw-wave>i{animation:none}
+        .lw-ic.lw-busy svg{animation:none;opacity:1}
+        .lw-ic.lw-busy .lw-wave>i{animation:none;opacity:0}
       }
       html[data-lw-hide-voice] span:has(> button[aria-label="${START_VOICE_LABEL}"]){display:none !important}
       html[data-lw-hide-voice] button[aria-label="${START_VOICE_LABEL}"]{display:none !important}
       .lw-rows{container-type:inline-size}
       .lw-meta{display:flex;align-items:flex-start;gap:.5rem;flex-shrink:0;margin-left:auto}
+      .lw-txt{transition:color var(--lw-base) var(--lw-standard)}
       @container (max-width:40rem){
         .lw-row{flex-wrap:wrap}
         .lw-txt{order:5;flex:1 1 100%;margin-top:.125rem}
       }
-      /* transcribing: a hairline along the row's bottom edge fills over the server's time estimate */
+      /* transcribing: a hairline along the row's bottom edge fills over the server's time estimate, with a soft sheen
+         sweeping along it; when the text is ready it eases to full (JS) and stays full while the row fades */
       .lw-prog{position:absolute;left:0;right:0;bottom:0;height:2px;transform-origin:left center;transform:scaleX(0);opacity:.85;pointer-events:none;will-change:transform}
+      .lw-prog.lw-sweep{background-image:linear-gradient(90deg,transparent,rgba(255,255,255,.38),transparent);background-size:40% 100%;background-repeat:no-repeat;
+        animation:lw-sweep var(--lw-shimmer) var(--lw-standard) infinite}
+      @keyframes lw-sweep{from{background-position:-70% 0}to{background-position:170% 0}}
+      .lw-done .lw-prog{transform:scaleX(1) !important}
       /* one accent everywhere: the app theme's accent (--ui-accent, what tabs/selections use); recording stays red */
       .lw-acc{color:var(--ui-accent,var(--color-primary))}
       .lw-acc-bg{background:var(--ui-accent,var(--color-primary))}
       .lw-tag{border-radius:9999px;padding:0 .4rem;font-size:.625rem;line-height:1rem;font-weight:600;background:color-mix(in srgb,currentColor 14%,transparent)}
       /* Text animations (Settings → Text → Animations). Only opacity/transform/colour/a 1.5px blur, all short.
          Live words: each NEW word arrives in the accent, slightly blurred and transparent, and settles into the row's
-         own text colour (no 'to' keyframe = it ends on the normal colour). Words already shown keep their element,
-         so they never replay. */
-      .lw-w{animation:lw-word-in .3s cubic-bezier(.2,.7,.2,1) backwards}
+         own text colour (no 'to' keyframe = it ends on the normal colour), on Hermes's type-in timing. Words already
+         shown keep their element, so they never replay; re-keyed words that did not change (.lw-w0) don't animate. */
+      .lw-w{animation:lw-word-in var(--lw-type) var(--lw-typeEase) backwards}
       @keyframes lw-word-in{from{color:var(--ui-accent,var(--color-primary));opacity:0;filter:blur(1.5px)}
         45%{color:var(--ui-accent,var(--color-primary));opacity:1;filter:blur(0)}}
-      /* dictation rows slide in/out; a finished row fades while its text lands in the composer */
-      .lw-rw{animation:lw-row-in .15s ease-out}
-      .lw-rw.lw-out{animation:lw-row-out .15s ease-in forwards;pointer-events:none}
-      @keyframes lw-row-in{from{opacity:0;transform:translateY(4px)}}
+      /* Correction: a word that CHANGED (not appended) cross-fades in place: the old word (data-was) fades out
+         underneath while the new one fades in with a faint accent flash */
+      .lw-wc{position:relative;animation:lw-word-fix var(--lw-type) var(--lw-typeEase) backwards}
+      .lw-wc::before{content:attr(data-was);position:absolute;left:0;top:0;white-space:pre;pointer-events:none;opacity:0;
+        animation:lw-word-was var(--lw-type) var(--lw-standard)}
+      @keyframes lw-word-fix{from{opacity:0}
+        40%{opacity:1;color:color-mix(in srgb,var(--ui-accent,var(--color-primary)) 55%,currentColor)}}
+      @keyframes lw-word-was{from{opacity:.75}to{opacity:0;filter:blur(1.5px)}}
+      /* Not-yet-confirmed words (the preview model may still revise them): a soft light sweep, like Hermes's
+         "Thinking" shimmer (tw-shimmer: linear, ~1.6 s, a dimmer band of the text colour). The gradient is fixed to
+         the viewport so one band travels across consecutive words. Motion-only: off with Animations/reduced motion. */
+      @media (prefers-reduced-motion:no-preference){
+        html:not([data-lw-anim="off"]) .lw-unconfirmed{
+          background-image:linear-gradient(100deg,currentColor 0 38%,color-mix(in srgb,currentColor 38%,transparent) 50%,currentColor 62% 100%);
+          background-size:320px 100%;background-repeat:repeat-x;background-attachment:fixed;
+          -webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}
+        html:not([data-lw-anim="off"]) .lw-w.lw-unconfirmed{animation:lw-word-in var(--lw-type) var(--lw-typeEase) backwards,lw-shimmer var(--lw-shimmer) linear infinite}
+        html:not([data-lw-anim="off"]) .lw-wc.lw-unconfirmed{animation:lw-word-fix var(--lw-type) var(--lw-typeEase) backwards,lw-shimmer var(--lw-shimmer) linear infinite}
+        html:not([data-lw-anim="off"]) .lw-w0.lw-unconfirmed{animation:lw-shimmer var(--lw-shimmer) linear infinite}
+      }
+      @keyframes lw-shimmer{from{background-position:0 0}to{background-position:320px 0}}
+      /* dictation rows slide in/out (Hermes's enter animation: .375rem up, base, its drawer-open curve); a finished
+         row fades out quickly while its text lands in the composer */
+      .lw-rw{animation:lw-row-in var(--lw-base) var(--lw-open)}
+      .lw-rw.lw-out{animation:lw-row-out var(--lw-fast) var(--lw-exit) forwards;pointer-events:none}
+      @keyframes lw-row-in{from{opacity:0;transform:translateY(.375rem)}}
       @keyframes lw-row-out{to{opacity:0;transform:translateY(-3px)}}
+      /* Settings: nested rows reveal/collapse (Hermes's composer status drawer: grid rows 0fr <-> 1fr, open on the
+         drawer curve, collapse on standard after a short beat; content fades). Unclipped once open, for focus rings. */
+      .lw-reveal{display:grid;grid-template-rows:0fr;transition:grid-template-rows var(--lw-base) var(--lw-standard) var(--lw-beat)}
+      .lw-reveal.lw-open{grid-template-rows:1fr;transition:grid-template-rows var(--lw-slow) var(--lw-open)}
+      .lw-reveal-in{min-height:0;overflow:hidden}
+      .lw-reveal.lw-open>.lw-reveal-in{animation:lw-unclip 0s linear var(--lw-slow) forwards}
+      @keyframes lw-unclip{to{overflow:visible}}
+      .lw-reveal-in>*{opacity:0;translate:0 -.25rem;transition:opacity var(--lw-fast) var(--lw-standard),translate var(--lw-base) var(--lw-standard)}
+      .lw-reveal.lw-open .lw-reveal-in>*{opacity:1;translate:0 0;transition:opacity var(--lw-base) var(--lw-standard) var(--lw-beat),translate var(--lw-slow) var(--lw-open)}
       /* landed text in the composer: CSS Custom Highlight API steps (no DOM change, undo/caret untouched),
-         accent -> normal over ~800 ms; the step names are lw-land-0 (strongest) .. lw-land-${LAND_STEPS - 1} */
+         accent -> normal over the 'land' token; the step names are lw-land-0 (strongest) .. lw-land-${LAND_STEPS - 1} */
       ${Array.from({ length: LAND_STEPS }, (_, k) => {
         const f = 1 - k / LAND_STEPS
         return `::highlight(lw-land-${k}){color:color-mix(in srgb,var(--ui-accent,var(--color-primary)) ${Math.round(85 * f)}%,currentColor);background-color:color-mix(in srgb,var(--ui-accent,var(--color-primary)) ${Math.round(16 * f)}%,transparent)}`
       }).join('\n      ')}
-      html[data-lw-anim="off"] .lw-w,html[data-lw-anim="off"] .lw-rw{animation:none}
-      @media (prefers-reduced-motion:reduce){.lw-w,.lw-rw{animation:none}}
+      /* Animations off: same end states as reduced motion, no movement */
+      html[data-lw-anim="off"] :is(.lw-w,.lw-wc,.lw-rw,.lw-prog,.lw-reveal-in,.lw-ic .lw-wave>i){animation:none}
+      html[data-lw-anim="off"] .lw-wc::before{animation:none}
+      html[data-lw-anim="off"] .lw-ic svg{animation:none;opacity:0}
+      html[data-lw-anim="off"] .lw-ic.lw-busy svg{opacity:1}
+      html[data-lw-anim="off"] .lw-ic.lw-busy .lw-wave>i{opacity:0}
+      html[data-lw-anim="off"] :is(.lw-reveal,.lw-reveal-in>*,.lw-txt,.lw-ic,button[data-lw-mic],button[data-lw-mic] svg,.lw-wave>i){transition:none}
+      @media (prefers-reduced-motion:reduce){
+        .lw-w,.lw-wc,.lw-wc::before,.lw-rw,.lw-prog,.lw-reveal-in{animation:none}
+        .lw-done .lw-prog{transition:none}
+        .lw-reveal,.lw-reveal-in>*,.lw-txt{transition:none}
+      }
+      html[data-lw-anim="off"] .lw-reveal.lw-open>.lw-reveal-in{overflow:visible}
+      @media (prefers-reduced-motion:reduce){.lw-reveal.lw-open>.lw-reveal-in{overflow:visible}}
     `
     document.head.appendChild(style)
     const applyHideVoice = () => root.toggleAttribute('data-lw-hide-voice', !!P().hideVoiceModeButton)
@@ -716,6 +831,35 @@ export default {
       }
     }
     const animOn = () => P().animations && !reducedMotion()
+    // <html data-lw>: 'recording' (red mic) | 'busy' (a take is transcribing: accent mic) | absent
+    const syncLw = () => {
+      if (S.recording) return
+      if (S.takes.some(t => t.state === 'processing')) root.dataset.lw = 'busy'
+      else if (root.dataset.lw === 'busy') delete root.dataset.lw
+    }
+    subs.add(syncLw)
+    // a motion token in ms, as the page resolves it (Hermes's live value in Portal, our fallback otherwise).
+    // Read at most once a second (the shell can switch at runtime; the progress glide asks every frame).
+    let motionAt = -1e9
+    const motionCache = new Map()
+    const motionMs = name => {
+      const now = performance.now()
+      if (now - motionAt > 1000) {
+        motionCache.clear()
+        motionAt = now
+      }
+      if (!motionCache.has(name)) {
+        const fb = parseMs(MOTION[name], 0)
+        let v = fb
+        try {
+          v = parseMs(getComputedStyle(root).getPropertyValue(`--lw-${name}`), fb)
+        } catch {
+          /* fallback */
+        }
+        motionCache.set(name, v)
+      }
+      return motionCache.get(name)
+    }
 
     // tag the real mic button(s) so CSS never touches look-alike buttons (e.g. the scroll rail)
     let levelStale = false // set when tagging changed: the meter re-reads its element list on its next frame
@@ -960,7 +1104,7 @@ export default {
 
     // The level lives ONLY on the elements that draw it (tagged mic buttons + the bar's .lw-ic icon), never on
     // <html>: an inherited custom property on the root re-styles the whole document every frame.
-    const LEVEL_SEL = 'button[data-lw-mic], .lw-ic'
+    const LEVEL_SEL = 'button[data-lw-mic], .lw-ic:not(.lw-busy)'
     const METER_MS = 33 // ~30 fps
     let levelEls = []
     let levelAt = 0 // last list refresh
@@ -1164,7 +1308,7 @@ export default {
       t.stopAt = Date.now()
       startProg() // progress bar starts on a local guess; the server estimate refines it
       clearInterval(ticker)
-      delete root.dataset.lw
+      root.dataset.lw = 'busy' // straight from recording red to the accent; syncLw clears it if nothing transcribes
       cancelAnimationFrame(raf)
       raf = 0
       clearLevel()
@@ -1385,12 +1529,13 @@ export default {
         if (disposed) return
         const live = S.takes.filter(t => t.state === 'processing' && !t.finishing && (t.etaEnd || t.stopAt))
         const now = performance.now()
+        const glideMs = motionMs('fast') // time constant of the glide toward a new estimate
         for (const t of live) {
           // glide toward the target (no jumps when a new estimate arrives); never go backwards
           const dt = Math.min(100, now - (t.progAt || now))
           t.progAt = now
           const target = progOf(t), cur = t.prog || 0
-          t.prog = Math.max(cur, cur + (target - cur) * Math.min(1, dt / 140))
+          t.prog = Math.max(cur, cur + (target - cur) * Math.min(1, dt / glideMs))
           const el = document.querySelector(`[data-lw-prog="${t.id}"]`)
           if (el) el.style.transform = `scaleX(${t.prog.toFixed(4)})`
         }
@@ -1399,17 +1544,20 @@ export default {
       progRaf = requestAnimationFrame(frame)
     }
 
-    // done: zip the bar to full with a quick ease-out, then let the row clear
+    // done: ease the bar to full (no snap), then let the row clear
     const finishBar = async t => {
       const el = document.querySelector(`[data-lw-prog="${t.id}"]`)
       if (!el) return
       t.finishing = true
-      const ms = Math.round(140 + 160 * (1 - (t.prog || 0))) // shorter when it's nearly there
-      el.style.transition = `transform ${ms}ms cubic-bezier(.2,.9,.3,1)`
+      // eases the rest of the way on Hermes's settle curve: base when nearly there, up to slow from further back
+      const base = motionMs('base'), slow = motionMs('slow')
+      const ms = animOn() ? Math.round(base + (slow - base) * Math.min(1, 2 * (1 - (t.prog || 0)))) : 0
+      el.classList.remove('lw-sweep')
+      el.style.transition = ms ? `transform ${ms}ms var(--lw-enter)` : 'none'
       void el.offsetWidth
       el.style.transform = 'scaleX(1)'
       t.prog = 1
-      await sleep(ms + 60)
+      await sleep(ms + 40)
     }
 
     const poll = async t => {
@@ -1877,10 +2025,11 @@ export default {
     }
     const glow = r => {
       const L = { k: -1, raf: 0 }
+      const landMs = motionMs('land')
       let t0 = 0
       const step = now => {
         if (!t0) t0 = now
-        const p = (now - t0) / LAND_MS
+        const p = (now - t0) / landMs
         const k = Math.floor(p * p * LAND_STEPS) // ease-in: holds the accent a moment, then settles faster
         if (k !== L.k) {
           if (L.k >= 0) landDrop(L.k, r)
@@ -2375,16 +2524,37 @@ export default {
       if (t.pvText !== t.partial) {
         const live = P().removeFillers ? t.partial.split(/\s+/).filter(w => w && !isFillerWord(w)).join(' ') : t.partial
         const pv = previewWords(t.pv, live)
+        // per key: ripple delay + kind ('same' | 'changed' | 'new', see wordKinds) + the word it replaced.
+        // Kept for keys that survive, so a word's class never flips on a later partial (no replayed animation).
+        const kinds = wordKinds(t.pv?.words, pv.words)
         const delays = new Map()
-        pv.keys.forEach((k, i) => delays.set(k, i < pv.fresh ? (t.pv?.delays.get(k) ?? 0) : Math.min(200, (i - pv.fresh) * 35)))
-        t.pv = { ...pv, delays }
+        const kind = new Map()
+        const was = new Map()
+        const step = motionMs('stagger')
+        let n = 0
+        pv.keys.forEach((k, i) => {
+          if (i < pv.fresh) {
+            delays.set(k, t.pv?.delays.get(k) ?? 0)
+            kind.set(k, t.pv?.kind.get(k) ?? 'same')
+            if (t.pv?.was.has(k)) was.set(k, t.pv.was.get(k))
+            return
+          }
+          kind.set(k, kinds[i])
+          if (kinds[i] === 'same') return delays.set(k, 0) // re-keyed but unchanged: no animation
+          if (kinds[i] === 'changed') was.set(k, casePreviewWord(t.pv.words[i], i))
+          delays.set(k, Math.min(step * 6, n++ * step)) // a batch ripples in left to right
+        })
+        t.pv = { ...pv, delays, kind, was }
         t.pvText = t.partial
       }
-      const { words, keys, delays } = t.pv
+      const { words, keys, delays, kind, was } = t.pv
+      const from = unconfirmedFrom(words.length, t.state === 'recording')
       return words.map((w, i) => {
         const s = casePreviewWord(w, i)
+        const k = kind.get(keys[i])
         return jsx('span', {
-          className: 'lw-w',
+          className: (k === 'changed' ? 'lw-w lw-wc' : k === 'same' ? 'lw-w0' : 'lw-w') + (i >= from ? ' lw-unconfirmed' : ''),
+          'data-was': k === 'changed' ? was.get(keys[i]) : undefined,
           style: delays.get(keys[i]) ? { animationDelay: `${delays.get(keys[i])}ms` } : undefined,
           children: i < words.length - 1 ? s + ' ' : s
         }, keys[i])
@@ -2429,18 +2599,17 @@ export default {
                     ? null
                     : jsx('span', {
                         key: 'b',
-                        className: 'lw-prog lw-acc-bg',
+                        className: 'lw-prog lw-acc-bg' + (t.finishing ? '' : ' lw-sweep'),
                         'data-lw-prog': t.id,
                         style: { transform: `scaleX(${t.prog || 0})` }
                       }),
-                  // transcribing: no icon; the bottom progress bar says it all and the text gets the room
-                  rec
-                    ? jsx('div', {
-                        key: 'i',
-                        className: 'lw-ic flex size-5 shrink-0 items-center justify-center rounded-full',
-                        children: [jsx(MicIcon, {}, 'mic'), jsx(WaveIcon, {}, 'wave')]
-                      })
-                    : null,
+                  // the same icon element through both states (so it can cross-fade): red waveform while recording,
+                  // easing to the accent mic glyph once the take is transcribing
+                  jsx('div', {
+                    key: 'i',
+                    className: 'lw-ic flex size-5 shrink-0 items-center justify-center rounded-full' + (rec ? '' : ' lw-busy'),
+                    children: [jsx(MicIcon, {}, 'mic'), jsx(WaveIcon, {}, 'wave')]
+                  }),
                   rec ? jsx('span', { key: 't', className: 'mt-0.5 shrink-0 font-mono text-[0.6875rem]', children: fmt((Date.now() - t.t0) / 1000) }) : null,
                   jsx('span', {
                     key: 'x',
@@ -2482,15 +2651,18 @@ export default {
       const now = new Set(rowEls.map(r => r.id))
       for (const [id, r] of shown.current) {
         if (now.has(id) || gone.current.has(id) || !animOn()) continue
+        // a take that finished keeps its bar full while fading (the copy's props hold an older fill)
+        const st = S.takes.find(x => x.id === id)?.state
+        const done = st === 'ready' || st === 'inserting' || st === 'inserted'
         gone.current.set(id, {
           id,
           seq: r.seq,
-          el: jsx('div', { className: 'lw-rw lw-out', inert: true, 'aria-hidden': 'true', children: r.el.props.children }, id)
+          el: jsx('div', { className: 'lw-rw lw-out' + (done ? ' lw-done' : ''), inert: true, 'aria-hidden': 'true', children: r.el.props.children }, id)
         })
         ctx.setTimeout(() => {
           gone.current.delete(id)
           set(n => n + 1)
-        }, 160)
+        }, motionMs('fast') + 40)
       }
       for (const id of now) gone.current.delete(id)
       shown.current = new Map(rowEls.map(r => [r.id, r]))
@@ -2505,7 +2677,8 @@ export default {
         ? [...countdowns.values()].filter(cd => cd.target === target).map(cd => {
             // sends after delay+1 ticks of the countdown loop; fill the bottom bar over exactly that time
             const total = P().autoSendDelaySec + 1
-            const fill = Math.max(0, Math.min(1, (P().autoSendDelaySec - cd.left + (Date.now() - cd.tick) / 1000) / total))
+            const lin = Math.max(0, Math.min(1, (P().autoSendDelaySec - cd.left + (Date.now() - cd.tick) / 1000) / total))
+            const fill = animOn() ? sendFill(lin) : lin
             return jsxs('div', {
               key: 'send-' + cd.key,
               role: 'status',
@@ -3029,8 +3202,36 @@ export default {
         ]
       })
     // Rows that only matter when the row above is on: indented under it with a rule, so the link is visible.
-    const Nested = (key, rows) =>
-      jsx('div', { key, className: 'ml-3 border-l-2 border-border pl-4', children: rows.filter(Boolean) })
+    // They reveal/collapse smoothly (height via the grid 0fr -> 1fr trick, plus opacity) when the parent flips; the
+    // rows stay mounted only while they are open or still collapsing, and are inert while closed.
+    function Reveal({ open, children }) {
+      const [mounted, setMounted] = useState(open)
+      const [shown, setShown] = useState(open)
+      useEffect(() => {
+        if (open) {
+          setMounted(true)
+          // one frame closed first, so the open state is a transition rather than the first paint
+          const r = requestAnimationFrame(() => requestAnimationFrame(() => setShown(true)))
+          return () => cancelAnimationFrame(r)
+        }
+        setShown(false)
+        const id = setTimeout(() => setMounted(false), animOn() ? motionMs('base') + motionMs('beat') + 40 : 0) // collapse = base after a beat
+        return () => clearTimeout(id)
+      }, [open])
+      if (!mounted) return null
+      return jsx('div', {
+        className: 'lw-reveal' + (shown ? ' lw-open' : ''),
+        inert: !open || undefined,
+        'aria-hidden': open ? undefined : 'true',
+        children: jsx('div', { className: 'lw-reveal-in', children })
+      })
+    }
+    const Nested = (key, open, rows) =>
+      jsx(Reveal, {
+        key,
+        open: !!open,
+        children: jsx('div', { className: 'ml-3 border-l-2 border-border pl-4', children: rows.filter(Boolean) })
+      })
 
     const duckRows = p =>
       !IS_MAC
@@ -3044,8 +3245,7 @@ export default {
               checked: p.duckOthers,
               onChange: on => onDuckToggle(on)
             }),
-            p.duckOthers
-              ? Nested('duckKids', [
+            Nested('duckKids', p.duckOthers, [
                   jsx(ListRow, {
                     key: 'duckLevel',
                     title: 'Level',
@@ -3062,7 +3262,6 @@ export default {
                     action: jsx(DuckStatus, {})
                   })
                 ])
-              : null
           ]
 
     function SettingsPage() {
@@ -3161,16 +3360,14 @@ export default {
             checked: p.autoSend,
             onChange: on => update({ autoSend: on })
           }),
-          p.autoSend
-            ? Nested('autoKids', [
+          Nested('autoKids', p.autoSend, [
                 jsx(ListRow, {
                   key: 'delay',
                   title: 'Delay',
                   description: 'Seconds after transcribing finishes before it sends. Typing restarts the countdown, Escape cancels. 0 = send immediately.',
                   action: seg(p.autoSendDelaySec, DELAY_CHOICES, ' s', n => update({ autoSendDelaySec: n }))
                 })
-              ])
-            : null,
+              ]),
           jsx(ToggleRow, {
             key: 'attach',
             label: 'Include attachments when sending',
@@ -3266,6 +3463,7 @@ export default {
       }
       beepCtx = null
       clearLevel()
+      subs.delete(syncLw)
       delete root.dataset.lw
       root.style.removeProperty('--lw-level')
       style.remove()
