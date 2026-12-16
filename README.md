@@ -157,7 +157,7 @@ On a Mac, Better Voice can turn other sound (YouTube, Spotify, Music…) down wh
 up the moment you let go. Turn it on in **Settings → Plugins → Better Voice** and pick a level. The rows are hidden on
 Windows and Linux.
 
-- **The level is a share of your current volume.** At 15% (the default), a volume of 60 becomes 9; 0% is silent; the
+- **The level is a share of your current volume.** At 25% (the default), a volume of 60 becomes 15; 0% is silent; the
   slider goes up to 50%. Nothing is ever turned up.
 - **The beeps stay audible.** The volume goes down just after the start beep and back up just before the stop beep.
 - **It never gets stuck low:**

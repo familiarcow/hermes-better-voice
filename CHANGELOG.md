@@ -1,7 +1,7 @@
 # Changelog
 
 ## Unreleased (lower-audio)
-- **Lower other audio while dictating (macOS, off by default):** other sound drops to a level you choose (0–50% *of the current volume*, 15% by default, never louder) just after the start beep, and comes back just before the stop beep. Esc, cancel and a lost microphone restore it too. A 3-second lease renewed every second, a crash-restore state file and "your own volume change wins" keep it from getting stuck low.
+- **Lower other audio while dictating (macOS, off by default):** other sound drops to a level you choose (0–50% *of the current volume*, 25% by default, never louder) just after the start beep, and comes back just before the stop beep. Esc, cancel and a lost microphone restore it too. A 3-second lease renewed every second, a crash-restore state file and "your own volume change wins" keep it from getting stuck low.
 - **Same computer:** the plugin's own gateway routes (`/duck/hold`, `/duck/release`, `/duck/status`) set the volume with `osascript`; nothing to install.
 - **Hermes on another computer:** a small Perl helper (`desktop/helper/`) on `127.0.0.1:47821`, run as a LaunchAgent, key-gated, refuses web pages. Settings → **Set up / Update / Repair / Remove** opens a pre-filled chat; the new `better-voice-helper` skill gives the agent the exact steps, and the command runs through the normal approval. **Copy command** is the fallback. The helper removes itself after 30 unused days.
 - New tests: `tests/duck.py`, `tests/helper.py`, `tests/duck_client.mjs`, `tests/skill.py`, and `tests/no_raw_bridge.py` (fails if the plugin or the helper reference Desktop's raw renderer bridge).

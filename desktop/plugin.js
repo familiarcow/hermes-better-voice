@@ -55,7 +55,7 @@ const DEFAULTS = {
   trigger: { kind: 'key', code: 'Space' }, // or { kind: 'mouse', button: MouseEvent.button }
   sendAttachments: true, // click the composer's own Send button so attachments go too
   duckOthers: false, // macOS: lower other audio while dictating
-  duckLevelPct: 15 // 0-50 in steps of 5: % OF THE CURRENT volume (relative, never louder)
+  duckLevelPct: 25 // 0-50 in steps of 5: % OF THE CURRENT volume (relative, never louder)
 }
 const HOLD_CHOICES = [150, 250, 400]
 
@@ -2414,6 +2414,25 @@ export default {
         ]
       })
     }
+    // A titled group of rows (same look as Hermes's own settings section headings).
+    const Section = (key, title, rows) =>
+      jsxs('section', {
+        key,
+        className: 'mb-6',
+        children: [
+          jsx('div', {
+            key: 'h',
+            className:
+              'mb-1 flex items-center gap-2 border-b border-border pb-1.5 pt-2 text-[length:var(--conversation-text-font-size)] font-medium',
+            children: title
+          }),
+          ...rows.filter(Boolean)
+        ]
+      })
+    // Rows that only matter when the row above is on: indented under it with a rule, so the link is visible.
+    const Nested = (key, rows) =>
+      jsx('div', { key, className: 'ml-3 border-l-2 border-border pl-4', children: rows.filter(Boolean) })
+
     const duckRows = p =>
       !IS_MAC
         ? []
@@ -2427,22 +2446,22 @@ export default {
               onChange: on => update({ duckOthers: on })
             }),
             p.duckOthers
-              ? jsx(ListRow, {
-                  key: 'duckLevel',
-                  title: 'Other audio level',
-                  description: `A share of your current volume: at ${p.duckLevelPct}%, 60 becomes ${Math.round((60 * p.duckLevelPct) / 100)}. 0% = silent. It never turns anything up.`,
-                  action: jsx(DuckLevel, {})
-                })
-              : null,
-            p.duckOthers
-              ? jsx(ListRow, {
-                  key: 'duckStatus',
-                  title: 'Audio control on this computer',
-                  description:
-                    'When Hermes runs on another computer, this one needs a small helper to change its volume. Set up asks ' +
-                    'Hermes to install it here (you approve the command); Copy command lets you paste it into Terminal instead.',
-                  action: jsx(DuckStatus, {})
-                })
+              ? Nested('duckKids', [
+                  jsx(ListRow, {
+                    key: 'duckLevel',
+                    title: 'Level',
+                    description: `A share of your current volume: at ${p.duckLevelPct}%, 60 becomes ${Math.round((60 * p.duckLevelPct) / 100)}. 0% = silent. It never turns anything up.`,
+                    action: jsx(DuckLevel, {})
+                  }),
+                  jsx(ListRow, {
+                    key: 'duckStatus',
+                    title: 'Audio control on this computer',
+                    description:
+                      'When Hermes runs on another computer, this one needs a small helper to change its volume. Set up asks ' +
+                      'Hermes to install it here (you approve the command); Copy command lets you paste it into Terminal instead.',
+                    action: jsx(DuckStatus, {})
+                  })
+                ])
               : null
           ]
 
@@ -2451,6 +2470,7 @@ export default {
       const spaceTrig = sameTrigger(p.trigger, SPACE_TRIGGER)
       return jsxs('div', {
         children: [
+          Section('sRecord', 'Recording', [
           jsx(ListRow, {
             key: 'trigger',
             title: 'Hold-to-talk trigger',
@@ -2466,7 +2486,9 @@ export default {
               ? 'How long to hold Space or the mic before recording starts (+100 ms when the composer has text).'
               : `How long to hold ${triggerLabel(p.trigger)} or the mic before recording starts.`,
             action: seg(p.holdDelayMs, HOLD_CHOICES, ' ms', n => update({ holdDelayMs: n }))
-          }),
+          })
+          ]),
+          Section('sSound', 'Sound', [
           jsx(ListRow, {
             key: 'beepSound',
             title: 'Start/stop sound',
@@ -2485,7 +2507,16 @@ export default {
               }
             })
           }),
-          ...duckRows(p),
+          ...duckRows(p)
+          ]),
+          Section('sText', 'Text', [
+          jsx(ToggleRow, {
+            key: 'preview',
+            label: 'Live preview',
+            description: 'Show words in the dictation row while you speak; off shows only the timer, then a progress bar.',
+            checked: p.livePreview,
+            onChange: on => update({ livePreview: on })
+          }),
           jsx(ListRow, {
             key: 'style',
             title: 'Insert style',
@@ -2498,34 +2529,26 @@ export default {
               ],
               onChange: v => update({ insertStyle: v })
             })
-          }),
-          jsx(ToggleRow, {
-            key: 'preview',
-            label: 'Live preview',
-            description: 'Show words in the dictation row while you speak; off shows only the timer, then a progress bar.',
-            checked: p.livePreview,
-            onChange: on => update({ livePreview: on })
-          }),
-          jsx(ToggleRow, {
-            key: 'hide',
-            label: 'Hide voice-conversation button',
-            description: 'Hide the composer\'s "Start voice conversation" button so it is not confused with dictation.',
-            checked: p.hideVoiceModeButton,
-            onChange: on => update({ hideVoiceModeButton: on })
-          }),
+          })
+          ]),
+          Section('sSend', 'Sending', [
           jsx(ToggleRow, {
             key: 'auto',
             label: 'Auto-send after transcribing',
-            description: 'Once your dictation is transcribed, the message sends by itself after the delay below. A bar fills along the bottom of the dictation row until it sends; record again or click ✕ to stop it.',
+            description: 'Once your dictation is transcribed, the message sends by itself after a short delay. A bar fills along the bottom of the dictation row until it sends; record again or click ✕ to stop it.',
             checked: p.autoSend,
             onChange: on => update({ autoSend: on })
           }),
-          jsx(ListRow, {
-            key: 'delay',
-            title: 'Auto-send delay',
-            description: 'Seconds after transcribing finishes before it sends. Typing restarts the countdown, Escape cancels. 0 = send immediately.',
-            action: seg(p.autoSendDelaySec, DELAY_CHOICES, ' s', n => update({ autoSendDelaySec: n }))
-          }),
+          p.autoSend
+            ? Nested('autoKids', [
+                jsx(ListRow, {
+                  key: 'delay',
+                  title: 'Delay',
+                  description: 'Seconds after transcribing finishes before it sends. Typing restarts the countdown, Escape cancels. 0 = send immediately.',
+                  action: seg(p.autoSendDelaySec, DELAY_CHOICES, ' s', n => update({ autoSendDelaySec: n }))
+                })
+              ])
+            : null,
           jsx(ToggleRow, {
             key: 'attach',
             label: 'Include attachments when sending',
@@ -2540,6 +2563,16 @@ export default {
             title: 'Enter while transcribing',
             description: 'Always on: Enter during a take sends once it lands. Escape unqueues the send; press it again to throw the dictation away.'
           })
+          ]),
+          Section('sApp', 'Hermes interface', [
+          jsx(ToggleRow, {
+            key: 'hide',
+            label: 'Hide voice-conversation button',
+            description: 'Hide the composer\'s "Start voice conversation" button so it is not confused with dictation.',
+            checked: p.hideVoiceModeButton,
+            onChange: on => update({ hideVoiceModeButton: on })
+          })
+          ])
         ]
       })
     }
