@@ -254,6 +254,10 @@ export default {
       }
       /* transcribing: a hairline along the row's bottom edge fills over the server's time estimate */
       .lw-prog{position:absolute;left:0;right:0;bottom:0;height:2px;transform-origin:left center;transform:scaleX(0);opacity:.85;pointer-events:none;will-change:transform}
+      /* one accent everywhere: the app theme's accent (--ui-accent, what tabs/selections use); recording stays red */
+      .lw-acc{color:var(--ui-accent,var(--color-primary))}
+      .lw-acc-bg{background:var(--ui-accent,var(--color-primary))}
+      .lw-acc-soft{color:var(--ui-accent,var(--color-primary));background:color-mix(in srgb,var(--ui-accent,var(--color-primary)) 15%,transparent)}
       .lw-tag{border-radius:9999px;padding:0 .4rem;font-size:.625rem;line-height:1rem;font-weight:600;background:color-mix(in srgb,currentColor 14%,transparent)}
     `
     document.head.appendChild(style)
@@ -1786,7 +1790,7 @@ export default {
       }
       const preview = P().livePreview
       const sendTag = t =>
-        willSend.has(t.id) ? jsx('span', { key: 'q', className: 'lw-tag mt-0.5 shrink-0 text-primary', children: 'Queued send' }) : null
+        willSend.has(t.id) ? jsx('span', { key: 'q', className: 'lw-tag lw-acc mt-0.5 shrink-0', children: 'Queued send' }) : null
       const bar = rows.length
         ? jsx('div', {
             className: 'lw-rows flex flex-col gap-2 pr-10 pb-1.5',
@@ -1803,13 +1807,13 @@ export default {
                     ? null
                     : jsx('span', {
                         key: 'b',
-                        className: 'lw-prog bg-primary',
+                        className: 'lw-prog lw-acc-bg',
                         'data-lw-prog': t.id,
                         style: { transform: `scaleX(${t.prog || 0})` }
                       }),
                   jsx('div', {
                     key: 'i',
-                    className: 'flex size-5 shrink-0 items-center justify-center rounded-full' + (rec ? ' lw-ic' : ' bg-primary/15 text-primary'),
+                    className: 'flex size-5 shrink-0 items-center justify-center rounded-full' + (rec ? ' lw-ic' : ' lw-acc-soft'),
                     children: rec ? [jsx(MicIcon, {}, 'mic'), jsx(WaveIcon, {}, 'wave')] : jsx(SpinIcon, {})
                   }),
                   rec ? jsx('span', { key: 't', className: 'mt-0.5 shrink-0 font-mono text-[0.6875rem]', children: fmt((Date.now() - t.t0) / 1000) }) : null,
@@ -1865,7 +1869,7 @@ export default {
                   'aria-hidden': 'true',
                   children: [
                     jsx('circle', { key: 'b', cx: 10, cy: 10, r: 7.5, fill: 'none', stroke: 'currentColor', strokeWidth: 2.5, className: 'text-border' }),
-                    jsx('circle', { key: 'f', cx: 10, cy: 10, r: 7.5, fill: 'none', stroke: 'currentColor', strokeWidth: 2.5, strokeLinecap: 'round', className: 'text-primary', strokeDasharray: 47.12, strokeDashoffset: 47.12 * (1 - remain) })
+                    jsx('circle', { key: 'f', cx: 10, cy: 10, r: 7.5, fill: 'none', stroke: 'currentColor', strokeWidth: 2.5, strokeLinecap: 'round', className: 'lw-acc', strokeDasharray: 47.12, strokeDashoffset: 47.12 * (1 - remain) })
                   ]
                 }),
                 jsx('span', { key: 't', className: 'min-w-0 flex-1 font-medium text-foreground/85', children: 'Auto-sending' }),
