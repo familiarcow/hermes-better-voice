@@ -2,7 +2,7 @@
 
 Fully local voice dictation for Hermes Desktop.
 
-- **Live preview + accurate final pass:** words stream in while you talk (Moonshine), then get replaced with an accurate final transcription when you stop (Whisper `large-v3-turbo` via `faster-whisper`).
+- **Live preview + accurate final pass:** words stream in while you talk (sherpa-onnx FastConformer, or Moonshine), then get replaced with an accurate final transcription when you stop (Whisper `large-v3-turbo`: on the Apple GPU via `mlx-whisper`, or `faster-whisper`). See [Choosing an engine](#choosing-an-engine).
 - **Overlapping takes:** keep dictating while earlier takes finish transcribing. Each take gets its own row in the dictation bar and lands in order.
 - **Insert at cursor or replace highlighted text:** place your cursor mid-sentence or highlight a phrase and hold Space (a quick tap still types a space). Short fixes automatically drop trailing punctuation and match capitalization, and replacements never auto-send.
 - **Clean Escape abort:** press `Esc` while recording or transcribing to quit cleanly — nothing is transcribed or inserted.
@@ -19,24 +19,25 @@ Better Voice has two halves that work together:
 
 | Component | Where it runs | What it does |
 |---|---|---|
-| **Gateway half** (`engine.py`, `dashboard/plugin_api.py`, `provider.py`) | Your Hermes host | Serves `/api/plugins/better-voice/*`, manages up to 2 isolated Moonshine worker subprocesses for live preview, and runs a single FIFO `faster-whisper` queue for final transcription (shared with Hermes's stock STT provider). |
+| **Gateway half** (`engine.py`, `backends.py`, `workers/`, `dashboard/plugin_api.py`, `provider.py`) | Your Hermes host | Serves `/api/plugins/better-voice/*`, manages up to 2 isolated live-preview worker subprocesses, and runs a single FIFO final-transcription queue (shared with Hermes's stock STT provider). The final pass runs in a persistent worker in its own venv (`mlx-whisper`) or inside Hermes (`faster-whisper`, also the fallback). |
 | **Desktop half** (`desktop/plugin.js`) | Hermes Desktop | Captures mic audio (16 kHz mono PCM), streams offset-addressed chunks with retries, renders the dictation bar & settings page, and handles cursor insertion, Escape abort, and sending. |
 
 Both halves are required. If the server plugin is disabled (for example after a Hermes upgrade), the dictation bar shows an inline notice with the command to re-enable it.
 
 ### Why two models?
 
-- **Moonshine** (`small` or `medium` English streaming, ~0.1 s lag, isolated venv): fast enough to show words as you speak, but less accurate on names and jargon. Optional (`--live none` skips it).
-- **Whisper `large-v3-turbo`** (via `faster-whisper`, ~1.6 GB): accurate whole-utterance transcription once you stop talking.
+- **Live preview** (sherpa-onnx FastConformer or Moonshine, English streaming, isolated venv): fast enough to show words as you speak, but less accurate on names and jargon. Optional.
+- **Final pass, Whisper `large-v3-turbo`** (~1.6 GB): accurate whole-utterance transcription once you stop talking, with your `stt.prompt` vocabulary and `stt.language`.
 
 ---
 
 ## Requirements
 
-- **Hermes 1.0+** (also works on 0.23+) with **`faster-whisper`** installed in Hermes's Python environment (included with Hermes's local STT / `stt-whisper` support).
+- **Hermes 1.0+** (also works on 0.23+). **`faster-whisper`** in Hermes's Python environment (included with Hermes's local STT / `stt-whisper` support) is the universal final engine and the fallback; on Apple Silicon the default final engine (`mlx-whisper`) lives in its own venv instead.
   - `plugin.yaml` intentionally omits `python_dependencies` so Hermes updates never hit version conflicts and auto-disable the plugin.
 - **Python 3.10+** on the Hermes host for `setup_runtime.py` (macOS's system Python 3.9 is too old; the script auto-detects Homebrew/newer Pythons).
 - Tested on **macOS (Apple Silicon)**.
+- Disk: about 0.6 GB (mlx venv) + 0.1 GB (sherpa venv) + the models (1.6 GB Whisper, 0.14 GB FastConformer).
 
 ---
 
@@ -54,7 +55,7 @@ hermes config set stt.provider better_voice
 hermes config set stt.streaming true
 ```
 
-`setup_runtime.py` is the only step that uses the network (downloads Moonshine ~100–300 MB into `~/.hermes/better-voice/venv` and the Whisper weights ~1.6 GB into the Hugging Face cache, then cleans up its temporary setup venv). Run `python3 ~/.hermes/plugins/better-voice/setup_runtime.py --check` at any time to verify what is installed, including `faster-whisper`.
+`setup_runtime.py` is the only step that uses the network. It detects your machine, installs the best engine pair for it into `~/.hermes/better-voice/` (one venv per engine, pinned packages, sha256-verified model files; Whisper files already in your Hugging Face cache are reused) and records the choice in `backends.json`. Run `python3 ~/.hermes/plugins/better-voice/setup_runtime.py --check` at any time to verify what is installed (checksums plus a 1 s smoke decode per engine).
 
 ### 2. Desktop half (on the machine running Hermes Desktop)
 
@@ -69,26 +70,71 @@ Hold **Space** in the composer and speak. Release to finalize, or press **Esc** 
 
 ---
 
-## Model options
+## Choosing an engine
 
-| Goal | Command |
+Better Voice uses two engines: a fast **live preview** that shows words while you talk, and a more accurate
+**final** pass that replaces them when you stop. `setup_runtime.py` detects your machine and installs the best
+pair for it. You can switch to any other supported engine at any time.
+
+### What setup picks
+
+| Your machine | Live preview | Final transcription | Typical wait after you stop |
+|---|---|---|---|
+| Apple Silicon Mac (macOS 14+), 16 GB+ | sherpa-onnx FastConformer | Whisper large-v3-turbo on the GPU (`mlx-whisper`) | ~0.3–0.4 s for 1–12 s takes, ~0.8 s at 35 s (measured on an M6; slower chips more) |
+| Apple Silicon Mac (macOS 14+), 8 GB | sherpa-onnx FastConformer | Whisper large-v3-turbo 4-bit (`mlx-whisper`) | ~0.3 s (measured on an M6 in the engine spike) |
+| Everything else (Intel Mac, Linux, Windows) | sherpa-onnx FastConformer | Whisper large-v3-turbo (`faster-whisper`; CUDA on NVIDIA if you set `stt.local.device cuda`) | ~4 s+ on a CPU; much less on an NVIDIA GPU |
+
+The live preview is English-only and lowercase without punctuation; the final text replaces it about a third of a
+second after you stop. Both final engines are Whisper, so `stt.prompt` (vocabulary) and `stt.language` work with either.
+If the final engine fails, that take falls back to `faster-whisper` (when it is installed in Hermes), then to the
+preview text.
+
+### See what is available and installed
+
+```bash
+python3 ~/.hermes/plugins/better-voice/setup_runtime.py --list
+python3 ~/.hermes/plugins/better-voice/setup_runtime.py --check
+```
+
+### Switch engines
+
+Install the engine once (this is the only step that downloads), then select it:
+
+```bash
+python3 ~/.hermes/plugins/better-voice/setup_runtime.py --add preview=moonshine:small
+hermes config set stt.better_voice.preview_backend moonshine
+```
+
+Set a key back to `auto` (or remove it) to return to setup's choice. The change applies to your next dictation; no
+restart is needed. To change setup's choice itself, re-run setup with `--preview ENGINE[:MODEL]` /
+`--final ENGINE[:MODEL]`.
+
+| Engine | Use it for | Runs on | Download | Licence |
+|---|---|---|---|---|
+| **Final:** `mlx-whisper` (`large-v3-turbo`, `large-v3-turbo-q4`) | Fastest Whisper on Apple Silicon; all languages, prompts | Apple Silicon, macOS 14+ | 1.6 GB / 0.46 GB | MIT |
+| **Final:** `faster-whisper` (`large-v3-turbo`, `small.en`, `base.en`) | NVIDIA GPUs; universal fallback (slow on CPU: ~4 s+) | Everywhere (inside Hermes) | 1.6 GB | MIT |
+| **Preview:** `sherpa-fastconformer` (`80ms`) | Lowest lag (~0.3–0.4 s), about half a CPU core; lowercase, no punctuation | macOS, Linux, Windows | 0.1 GB | Apache-2.0 / CC-BY-4.0 |
+| **Preview:** `moonshine` (`small`, `medium`) | Punctuated preview; ~1 CPU core | Apple Silicon (macOS 15+), Linux, Windows | 0.14 / 0.27 GB | MIT |
+| **Preview:** `none` | No live words; lowest resource use | — | — | — |
+
+Config keys (all under `stt.better_voice`, all optional):
+
+| Key | Values |
 |---|---|
-| Default: live preview + best accuracy | `setup_runtime.py` |
-| Better live preview, more CPU (~1.7 cores) | `setup_runtime.py --live medium` |
-| Lightest install, no live preview | `setup_runtime.py --live none` |
-| Lower RAM for final transcription | `setup_runtime.py --final small.en` |
+| `preview_backend` | `auto` (default) \| `sherpa-fastconformer` \| `moonshine` \| `none` |
+| `preview_model` | engine model from the table, or `auto`. The older `small` / `medium` / `none` still mean Moonshine at that size, or off. |
+| `final_backend` | `auto` (default) \| `mlx-whisper` \| `faster-whisper` |
+| `final_model` | engine model from the table, or `auto`. With `final_backend auto`, a `faster-whisper`-only model (`small.en`, `base.en`) selects `faster-whisper`. |
 
-You can change the final model later with:
+`auto` uses the profile setup recorded in `backends.json`; without one (an install from before engines were
+selectable) it is Moonshine + `faster-whisper`, exactly as before. An engine that is selected but not installed is
+skipped with a warning in the Hermes log.
 
-```bash
-hermes config set stt.better_voice.final_model small.en
-```
-
-Bias the model toward names, acronyms, and project jargon:
-
-```bash
-hermes config set stt.prompt "Your Company, Colleague Name, ProductName"
-```
+Tips:
+- Always set your language (`hermes config set stt.language en`). With `faster-whisper`, leaving it unset makes
+  every take about twice as slow (language detection).
+- Low on memory? Use `final_model large-v3-turbo-q4` (Apple Silicon, after `setup_runtime.py --add final=mlx-whisper:large-v3-turbo-q4`) or `preview_backend none`.
+- Bias the final pass toward names, acronyms, and project jargon: `hermes config set stt.prompt "Your Company, Colleague Name, ProductName"`.
 
 ---
 
@@ -112,7 +158,7 @@ Open **Settings → Plugins → Better Voice** (or `⌘K` → **Better Voice: se
   - Mic and Send button detection rely on English ARIA labels; if a label isn't matched, stock Hermes controls still work.
   - Auto-send with attachments falls back to text-only if the agent is busy and the Send button is disabled.
   - Undo after clicking `✕` restores the dictation but does not re-queue a cancelled send.
-  - Tested on macOS (Apple Silicon) only.
+  - Tested on macOS (Apple Silicon) only. Engine timings for other machines are estimates.
 
 ---
 
@@ -121,7 +167,10 @@ Open **Settings → Plugins → Better Voice** (or `⌘K` → **Better Voice: se
 Gateway engine and hardening tests (pass any short 16 kHz mono WAV):
 
 ```bash
-python tests/smoke.py your.wav
+python tests/smoke.py your.wav                          # the configured/auto engine pair
+python tests/smoke.py --final faster-whisper your.wav   # the in-process fallback engine
+python tests/smoke.py --preview moonshine your.wav
+python tests/engines.py your.wav                        # routing, fallback, timeout kill/respawn, ETA per engine
 python tests/hardening.py your.wav
 ```
 
@@ -139,4 +188,4 @@ rm -rf ~/.hermes/desktop-plugins/better-voice
 
 ## Licence
 
-MIT. See `LICENSE` and `NOTICE.md` (Moonshine, `faster-whisper`, and `smart-dictation`'s `local_stt.py`).
+MIT. See `LICENSE` and `NOTICE.md` (sherpa-onnx and the NVIDIA FastConformer model (CC-BY-4.0), mlx-whisper / MLX, Moonshine, `faster-whisper`, and `smart-dictation`'s `local_stt.py`).

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased (engine-swap)
+- **Pluggable engines:** a `backends.py` registry and `stt.better_voice.preview_backend` / `final_backend` (plus `*_model`; `auto` by default, older keys still honoured). `setup_runtime.py` detects the machine, installs the best pair into per-engine venvs with exact pins and sha256-verified models, records it in `backends.json`, and gains `--list`, `--add` and a smoke-decoding `--check`.
+- **Final pass on the Apple GPU:** `mlx-whisper` (same Whisper large-v3-turbo) in a persistent worker subprocess: about 0.3–0.4 s instead of about 4 s per take on an M6. The worker is killed and respawned on timeout; in-process `faster-whisper` stays as an engine and as the fallback.
+- **Lower-lag live preview:** sherpa-onnx NeMo FastConformer 80 ms (lowercase, about half a CPU core, every OS). Moonshine stays selectable.
+- Timing history in `eta.json` is kept per engine; takes report the `engine` that produced their text.
+
 ## 1.0.3
 - **Hermes 1.0 compatibility:** dropped unused `python_dependencies` pins from `plugin.yaml` so Hermes updates no longer auto-disable the plugin, and added an inline dictation-bar notice if the server half is disabled.
 - **Clean Escape abort:** pressing Esc while recording or transcribing cleanly discards the dictation without transcribing, inserting, or playing a stop beep.

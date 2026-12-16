@@ -5,6 +5,9 @@ P = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 def load(name, path):
     spec = importlib.util.spec_from_file_location(name, path); m = importlib.util.module_from_spec(spec); sys.modules[name] = m; spec.loader.exec_module(m); return m
 eng_mod = load('_better_voice_engine', P + '/engine.py'); api = load('lw_api', P + '/dashboard/plugin_api.py')
+import tempfile, pathlib
+_ETA = pathlib.Path(tempfile.mkdtemp(prefix='bv-hard-')) / 'eta.json'
+eng_mod.Turbo._eta_path = staticmethod(lambda: _ETA)  # never write the runtime dir's timing model from a test
 from fastapi import FastAPI
 from starlette.testclient import TestClient
 app = FastAPI(); app.include_router(api.router, prefix='/x'); c = TestClient(app); B = '/x'
@@ -65,14 +68,19 @@ c.delete(B + '/takes/h-abandon')
 
 # 6. per-take turbo cap: a wedged decode times out, the queue moves on, later takes fail fast as 'busy'
 check('result TTL is 6 h', eng_mod.RESULT_TTL_S == 21600, eng_mod.RESULT_TTL_S)
-real_decode = e.turbo._decode_locked
+# The wedge is specific to the in-process faster-whisper engine (a subprocess engine is killed instead; see
+# tests/engines.py), so route this section's takes there.
+real_chain = eng_mod._final_chain
+eng_mod._final_chain = lambda *a, **k: [('faster-whisper', 'large-v3-turbo')]
+fwb = e.turbo.backend('faster-whisper')
+real_decode = fwb._locked
 release = threading.Event()
-def slow_decode(take, path):
+def slow_decode(take, path, model):
     release.wait(30)  # stands in for a hung faster-whisper call
     return 'late text that must be ignored'
 saved = (eng_mod.TURBO_CAP_MIN_S, eng_mod.TURBO_CAP_MULT, eng_mod.TURBO_CAP_PAD_S, eng_mod.WEDGED_SLOT_TIMEOUT_S)
 eng_mod.TURBO_CAP_MIN_S, eng_mod.TURBO_CAP_MULT, eng_mod.TURBO_CAP_PAD_S, eng_mod.WEDGED_SLOT_TIMEOUT_S = 1, 0, 0, 1
-e.turbo._decode_locked = slow_decode
+fwb._locked = slow_decode
 def direct_take(tid, partial=''):
     t = e.create(tid, client_id='h'); t.live = False; t.pcm = bytearray(pcm[:32000]); t.partial = partial; t.end(); return t
 t0 = time.monotonic(); direct_take('h-wedge'); j = wait('h-wedge', 40)
@@ -84,10 +92,11 @@ check('while wedged, next take falls back fast (busy, preview text)', j['state']
 release.set(); time.sleep(0.5)
 check('stuck thread finished -> no longer wedged', c.get(B + '/health').json().get('turbo') != 'wedged')
 check('late result of a timed-out take is ignored', c.get(B + '/takes/h-wedge').json().get('state') == 'error')
-e.turbo._decode_locked = real_decode
+fwb._locked = real_decode
 eng_mod.TURBO_CAP_MIN_S, eng_mod.TURBO_CAP_MULT, eng_mod.TURBO_CAP_PAD_S, eng_mod.WEDGED_SLOT_TIMEOUT_S = saved
 direct_take('h-after'); j = wait('h-after')
 check('turbo works again after the wedge clears', j['state'] == 'done' and j.get('source') == 'turbo' and j['text'], j.get('text'))
+eng_mod._final_chain = real_chain
 for tid in ('h-wedge', 'h-busy', 'h-after'): c.post(B + f'/takes/{tid}/ack')
 
 # 7. orphan listing: done text only, only for the matching client_id, never audio

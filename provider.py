@@ -1,8 +1,9 @@
-"""better_voice provider (v0.2): thin wrapper over the shared engine (engine.py).
+"""better_voice provider: thin wrapper over the shared engine (engine.py).
 
-Live preview comes from Moonshine via the engine; the final text is whisper large-v3-turbo through the
-engine's FIFO queue. The Moonshine worker is freed at end-of-audio, so back-to-back takes keep their live
-text. Any failure returns an error envelope (or the Moonshine text) so Hermes can fall back. No network.
+Live preview comes from the engine's preview worker (sherpa-onnx FastConformer or Moonshine); the final text comes
+from its final backend (mlx-whisper or faster-whisper, Whisper large-v3-turbo) through the engine's FIFO queue.
+The preview worker is freed at end-of-audio, so back-to-back takes keep their live text. Any failure returns an
+error envelope (or the preview text) so Hermes can fall back. No network.
 """
 import importlib.util
 import sys
@@ -69,19 +70,41 @@ class LiveWhisperProvider(TranscriptionProvider):
             rt = home / 'live-whisper'  # pre-rename install
         return rt
 
+    def _backends(self):
+        m = sys.modules.get('_better_voice_backends')
+        if m is None:
+            path = Path(__file__).resolve().with_name('backends.py')
+            spec = importlib.util.spec_from_file_location('_better_voice_backends', path)
+            m = importlib.util.module_from_spec(spec)
+            sys.modules['_better_voice_backends'] = m
+            spec.loader.exec_module(m)
+        return m
+
+    def _any_installed(self, kind):
+        bk, rt = self._backends(), self._runtime()
+        reg = bk.PREVIEW if kind == 'preview' else bk.FINAL
+        return any(bk.installed(rt, kind, n, mo) for n, e in reg.items() if not e.get('in_process') for mo in e['models'])
+
     def is_available(self):
-        """Final (whisper) transcription only needs faster-whisper; the Moonshine live preview is optional."""
+        """A final engine exists: faster-whisper in this Python, or a subprocess engine setup installed (mlx-whisper).
+        The live preview is optional."""
+        if self.closed:
+            return False
         try:
-            return not self.closed and importlib.util.find_spec('faster_whisper') is not None
+            if importlib.util.find_spec('faster_whisper') is not None:
+                return True
+        except Exception:
+            pass
+        try:
+            return self._any_installed('final')
         except Exception:
             return False
 
     @property
     def streaming_capable(self):
-        """Live word-by-word text needs the Moonshine runtime from setup.py."""
+        """Live word-by-word text needs a preview engine from setup_runtime.py (sherpa-onnx or Moonshine)."""
         try:
-            rt = self._runtime()
-            return self.is_available() and (rt / 'venv' / 'bin' / 'python').exists() and (rt / 'worker.py').exists()
+            return self.is_available() and self._any_installed('preview')
         except Exception:
             return False
 
