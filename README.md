@@ -160,6 +160,12 @@ It is off by default because on the test set the `faster-whisper` engine was sli
 (WER 7.3 % vs 4.6 % for one pass over the whole take, from one dropped repeated sentence); `mlx-whisper` was not
 (3.9 % vs 4.6 %). If a stretch fails, the take quietly gets one normal pass over the whole recording at release.
 
+**Live corrections.** With this on and **Live preview** enabled, the dictation row also shows the final engine's text
+as each stretch finishes: the words it has confirmed are drawn in the normal colour, replacing the fast preview's
+words in place, and the preview's not-yet-confirmed tail stays dimmer after them. Corrected words fade in like new
+words (Settings → Text → Animations; still under `prefers-reduced-motion`). Corrections arrive about 1-2 s after each
+pause, so on short takes (no stretch yet) the row looks exactly as before. With Live preview off nothing changes.
+
 Tips:
 - Always set your language (`hermes config set stt.language en`) before running setup. With `faster-whisper`, leaving
   it unset makes every take about twice as slow (language detection). Setup reads `stt.language` (it never writes your
