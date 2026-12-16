@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (live corrections)
+- **The accurate engine corrects the live text while you speak** (with `transcribe_while_recording` on): each stretch the final engine finishes is sent to Desktop as `confirmed` text (on the audio reply and the status poll). The dictation row shows it in the normal colour in place of the preview's words, followed by the fast preview's unconfirmed tail (dimmer). The split is an edit-distance alignment of the two transcripts anchored at the start of the take. Only corrected and new words fade in; words both engines agree on keep their element and just brighten. If the final pass never comes (gateway unreachable, timeout), the fallback text is confirmed text + tail instead of the raw preview. Live preview off: no change.
+- New test: `tests/livefix.mjs`; `tests/stream.py` checks `confirmed` while recording, its growth, its absence when off/failed/done.
+
 ## Unreleased (worklet)
 - **Mic capture on an AudioWorklet:** replaces the deprecated `ScriptProcessorNode` (Chromium's console deprecation warning is gone). Same 16 kHz Int16 PCM in the same 2048-sample blocks, same pre-roll and waveform; the worklet loads from a Blob URL and the old ScriptProcessor stays as an automatic fallback. New test: `tests/mic_worklet.mjs`.
 
