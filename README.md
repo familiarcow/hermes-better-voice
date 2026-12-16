@@ -138,6 +138,9 @@ switched in **Settings → Plugins → Better Voice → Engines** without downlo
     words in place, with the preview's newest words dimmer after them. It is Automatic because on the test set
     `faster-whisper` got slightly less accurate this way (7.3 % vs 4.6 % word errors, from one dropped repeated
     sentence) while `mlx-whisper` did not (3.9 % vs 4.6 %).
+  - **Unload when idle:** **5 min**, **10 min** (default), **30 min** or **Keep loaded**. The speech models load
+    when you start a take (the live preview first, then the final engine, while you talk; about a second when the
+    files are in the Mac's cache) and are let go after this long without a dictation, freeing about 2.5 GB.
   - **Last take** shows which engines your most recent dictation actually used.
 - **Sound:** start/stop tone (`Off`, `Soft sub`, `Marimba`; click to preview) and, on a Mac,
   **Lower other audio while dictating** (below).
@@ -160,7 +163,8 @@ All under `stt.better_voice` in Hermes's config. A key that is set wins over Set
 | `final_backend` | `auto` (default) \| `mlx-whisper` \| `faster-whisper` |
 | `final_model` | a model from `--list`, or `auto`. With `final_backend auto`, a `faster-whisper`-only model (`small.en`, `base.en`) selects `faster-whisper`. |
 | `transcribe_while_recording` | `true` \| `false`; overrides Settings' Automatic/On/Off. |
-| `idle_unload_minutes` | Stop the final engine's worker after this many idle minutes (frees ~1.5–2 GB); it reloads while you start the next take (~1 s). Default `10` on Macs with 16 GB or less, never on bigger machines. `0` = never. |
+| `idle_unload_minutes` | Let go of the speech models after this many idle minutes (frees ~2.5 GB); they reload while you start the next take (~1 s). Overrides Settings' **Unload when idle** (default `10`). `0` = keep loaded. |
+| `shared_engine` | `true` (default) \| `false`: run this profile's models in its own processes instead of the shared engine. |
 
 `auto` uses the pick in `backends.json`. An engine that is selected but not installed is skipped with a warning in
 the Hermes log. Other useful Hermes keys: `stt.language` (see above) and `stt.prompt` to bias the final text toward
@@ -245,11 +249,41 @@ If the helper hears nothing from Better Voice for 30 days, it removes itself.
 
 | Part | Where it runs | What it does |
 |---|---|---|
-| **Hermes half** (`engine.py`, `backends.py`, `workers/`, `dashboard/plugin_api.py`, `provider.py`) | The Hermes computer | Serves `/api/plugins/better-voice/*`, runs up to 2 live-preview workers and one queue of final transcriptions (shared with Hermes's own speech-to-text). `mlx-whisper` runs in its own worker process; `faster-whisper` runs inside Hermes. |
+| **Hermes half** (`engine.py`, `backends.py`, `shared_engine.py`, `workers/`, `dashboard/plugin_api.py`, `provider.py`) | The Hermes computer | Serves `/api/plugins/better-voice/*` and runs one queue of final transcriptions (shared with Hermes's own speech-to-text). The live-preview and `mlx-whisper` worker processes run in the shared engine (below); `faster-whisper` runs inside Hermes. |
 | **Desktop half** (`desktop/plugin.js`) | Hermes Desktop | Records the mic (16 kHz mono), streams it to the Hermes half, draws the dictation row and the settings page, inserts the text and sends. |
 
 Both halves are needed. If the Hermes half is disabled (for example after a Hermes upgrade), the dictation row shows
 the command to turn it back on.
+
+**One shared engine for every Hermes profile.** Hermes runs a second profile's plugin in that profile's own process,
+which used to mean a second copy of the models. Now the model processes (live preview and `mlx-whisper`) run in one
+small background engine per user (`shared_engine.py`, about 15 MB itself), reached over a private socket in
+`~/.hermes/better-voice/run/` (`~/.hermes/live-whisper/run/` on older installs). The first profile that needs it
+starts it; the others connect. A model stays loaded while any profile is using it and is let go once every profile's
+**Unload when idle** time has passed; with nothing loaded the engine exits after 30 s. If it crashes it is started
+again on the next take (a take caught mid-transcription is retried once); if it cannot be used at all, the profile
+runs the models itself as before. A profile that has never picked engines uses the ones setup installed and picked
+on this computer, so it needs no install of its own. `faster-whisper` still runs inside Hermes.
+
+### Privacy between profiles
+
+The shared engine is only an engine: it holds no profile's data and cannot list anything.
+
+- **Settings travel with each request.** Language, prompt/vocabulary, thresholds, the engine choice and transcribe
+  while recording are read by the calling profile from its own config and `backends.json` and sent with the request.
+  The engine never reads any Hermes config or profile folder, and keeps nothing between requests.
+- **Audio is sent, not shared.** The calling profile sends the take's audio over the socket. For the final pass the
+  engine writes it to `run/tmp/` (`0600`) for the worker and deletes it as soon as the text is back. It never opens a
+  profile's spool.
+- **Takes stay in their profile.** Spool files, orphan recovery, "Last take", the timing model and history live
+  under the calling profile's own `~/.hermes/…/better-voice/` and are only served by that profile's own routes. The
+  engine has no notion of a take, so nothing it does can list another profile's dictations.
+- **Nothing carries over between requests.** Each final request is a fresh decode with its own prompt (no previous
+  text is conditioned on). Each preview take gets a fresh stream on whichever loaded preview process is free.
+- **No secrets, no profile environment.** The engine and its workers start with a minimal environment (`PATH`,
+  `HOME`, locale): no `HERMES_*` variables and no API keys from whichever profile happened to start it.
+- **Only you can connect.** The run folder is `0700` and must be owned by you, the socket is `0600`, and the engine
+  checks the connecting process's user id.
 
 ## Requirements
 
@@ -279,7 +313,7 @@ the command to turn it back on.
 ```bash
 hermes config set stt.provider <your previous provider>     # setup printed it if it changed it
 hermes plugins remove better-voice
-rm -rf ~/.hermes/better-voice                              # engines and models (~2 GB)
+rm -rf ~/.hermes/better-voice                              # engines, models (~2 GB) and the shared engine's run/ folder
 ```
 
 On the same computer, the Desktop half goes away with the plugin. On a separate Desktop computer, or if you
@@ -298,6 +332,7 @@ python tests/engines.py your.wav                        # routing, fallback, tim
 python tests/stream.py your.wav                         # transcribe while recording: cuts, tail-only release, live corrections
 python tests/language.py                                # stt.language: setup reads/records it, every engine gets it
 python tests/idle.py your.wav                           # idle unload of the final worker + reload on record start
+python tests/shared_engine.py                           # shared engine: two profiles, privacy, lock race, crash restart, idle (no models)
 python tests/eta.py your-30s.wav                        # progress estimate per engine/mode
 python tests/hardening.py your.wav
 python tests/picker.py                                  # Settings engine picker routes (temp runtime dir; no audio)
@@ -305,6 +340,7 @@ python tests/duck.py [--real]                           # lower-audio gateway ro
 python3 tests/helper.py [--fake] [--launchagent] [--self-remove]   # the laptop helper (test copy on other ports)
 python3 tests/no_raw_bridge.py                          # plugin.js and the helper never touch Desktop's raw bridge
 node tests/engines_view.mjs                             # Engines section choices and notes
+node tests/idle_view.mjs                                # Unload when idle choices and override note
 node tests/livefix.mjs                                  # live corrections: confirmed text vs preview tail
 node tests/triggers.mjs                                 # first/second trigger rules
 node tests/duck_client.mjs                              # lower-audio client: hold/renew/release
