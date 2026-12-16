@@ -85,7 +85,9 @@ check('join: one space, seams kept', m._join('Hello there.', 'General Kenobi.') 
 check('join: empty sides', m._join('', 'a') == 'a' and m._join('a', '') == 'a' and m._join('', '') == '')
 check('join: forced seam drops an echoed word', m._join('we went to the', 'the shop', forced=True) == 'we went to the shop')
 check('join: pause seam keeps a real repeat', m._join('we went to the', 'the shop') == 'we went to the the shop')
-check('default is off unless configured', m._streaming_enabled() is m.STREAM_DEFAULT)
+# (independent of the live config.yaml, which may have it on)
+check('default is off unless configured', m.STREAM_DEFAULT is False and m._cfg_bool({}, 'transcribe_while_recording', m.STREAM_DEFAULT) is False
+      and m._cfg_bool({'transcribe_while_recording': True}, 'transcribe_while_recording', m.STREAM_DEFAULT) is True)
 
 # ---- 2. engine path ----
 def mic(pcm):
@@ -135,6 +137,34 @@ check('stream on: same words as the whole pass (+-2)', abs(len(nw(st.text)) - le
 check('stream on: release only decodes the tail (faster than the whole pass)', ls < lw, f'{ls:.2f}s vs {lw:.2f}s')
 check('eta.json has a +stream timing block', any(k.endswith('+stream') for k in e.turbo.tm), str(list(e.turbo.tm)))
 
+# live corrections: while recording, info()/the audio reply carry 'confirmed' = the decoded stretches joined, in order
+CFG['transcribe_while_recording'] = True
+lc = e.create(f'st-{RUN}-live', 'stream-test')
+seen_conf = []
+for i in range(0, len(take_pcm), 3200):
+    lc.add_audio(take_pcm[i:i + 3200])
+    seen_conf.append(lc.info().get('confirmed', ''))
+    time.sleep(0.03)   # ~3x real time, so stretches finish decoding while audio is still arriving
+deadline = time.monotonic() + 300
+while any(sg.text is None for sg in lc.segs) and lc.stream and time.monotonic() < deadline:
+    seen_conf.append(lc.info().get('confirmed', ''))
+    time.sleep(0.05)
+info = lc.info()
+want = ''
+pf = False
+for sg in lc.segs:
+    want, pf = m._join(want, sg.text, pf), sg.forced
+check('live: confirmed = all decoded stretches joined (recording)', info.get('confirmed') == want and want, repr(want[:60]))
+grow = [c for c in seen_conf if c]
+check('live: confirmed only ever grows (each value a prefix of the next), and grows mid-take',
+      all(b.startswith(a) for a, b in zip(grow, grow[1:])) and len(set(grow)) >= 2,
+      f'{len(set(grow))} distinct values')
+lc.end()
+lc.done.wait(300)
+check('live: the final text starts with the confirmed text (only the tail was added)', lc.text.startswith(want), lc.text[:60])
+check('live: no confirmed once done', 'confirmed' not in lc.info())
+check('live: stream off -> no confirmed', 'confirmed' not in whole.info() and whole.confirmed() == '')
+
 # a stretch failing while recording -> one whole pass at release, still correct
 b = e.turbo.backend(chain[0][0])
 real = b.run
@@ -151,6 +181,7 @@ def flaky(take, path, model, cap, job=None):
 b.run = flaky
 fb, _ = run(True)
 b.run = real
+check('stretch failure -> no confirmed text (the preview alone is shown)', fb.confirmed() == '')
 check('stretch failure -> whole pass at release', fb.state == 'done' and fb.source == 'turbo' and not fb.segs and not fb.stream
       and len(nw(fb.text)) >= len(nw(whole.text)) - 2, fb.text[:60])
 

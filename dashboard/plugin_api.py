@@ -113,7 +113,11 @@ async def audio(take_id: str, request: Request, offset: int = 0):
     chunk = chunk[: len(chunk) // 2 * 2]
     if chunk:
         await asyncio.to_thread(t.add_audio, chunk)
-    return {'have': t.have(), 'partial': t.partial, 'live': bool(t.live)}
+    r = {'have': t.have(), 'partial': t.partial, 'live': bool(t.live)}
+    c = t.confirmed() if hasattr(t, 'confirmed') else ''
+    if c:
+        r['confirmed'] = c  # live corrections: final-engine text of the stretches decoded so far
+    return r
 
 
 @router.post('/takes/{take_id}/end')

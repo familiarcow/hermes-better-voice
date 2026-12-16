@@ -918,8 +918,26 @@ class Take:
         self.done.set()
         return was
 
+    def confirmed(self):
+        """Live corrections: the final engine's text for the stretches decoded so far (transcribe while recording), in
+        order and only up to the first one still pending, so it always covers the take from its start. '' when the take
+        is not streaming (off, or a stretch failed: it gets a whole pass at release, and the preview alone is shown)."""
+        if not self.stream:
+            return ''
+        text, prev_forced = '', False
+        for sg in list(self.segs):
+            if sg.text is None:
+                break
+            text = _join(text, sg.text, prev_forced)
+            prev_forced = sg.forced
+        return text
+
     def info(self):
         d = {'take_id': self.id, 'state': self.state, 'partial': self.partial, 'live': bool(self.live and self.state == 'recording')}
+        if self.state in ('recording', 'queued', 'finalizing'):
+            c = self.confirmed()
+            if c:
+                d['confirmed'] = c
         if self.state in ('done', 'error'):
             d.update(text=self.text, source=self.source)
             if self.engine and self.source == 'turbo':
