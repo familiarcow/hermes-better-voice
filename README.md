@@ -147,12 +147,75 @@ Open **Settings → Plugins → Better Voice** (or `⌘K` → **Better Voice: se
 - **Insertion:** insert style (`space` or `newline`).
 - **Sending:** auto-send after transcribing (off by default), countdown delay, include attachments.
 - **UI:** optionally hide Hermes's stock voice-conversation button (off by default). Recording indicators stay red; other accents follow your Hermes Desktop theme.
+- **Lower other audio while dictating** (macOS, off by default): see below.
+
+---
+
+## Lower other audio while dictating
+
+On a Mac, Better Voice can turn other sound (YouTube, Spotify, Music…) down while you hold to talk, then turn it back
+up the moment you let go. Turn it on in **Settings → Plugins → Better Voice** and pick a level. The rows are hidden on
+Windows and Linux.
+
+- **The level is a share of your current volume.** At 15% (the default), a volume of 60 becomes 9; 0% is silent; the
+  slider goes up to 50%. Nothing is ever turned up.
+- **The beeps stay audible.** The volume goes down just after the start beep and back up just before the stop beep.
+- **It never gets stuck low:**
+  - Esc, cancel and a lost microphone restore it at once, like a normal release.
+  - While you talk, the plugin renews a 3-second lease every second. If Hermes quits or crashes, the window reloads or
+    the network drops, the volume comes back by itself within about 3 seconds.
+  - The original volume is written to disk before it's lowered. A crash of the part doing the lowering is repaired
+    the next time that part starts.
+- **Your own changes win.** If you change the volume during a take, it's left where you put it.
+- It changes the Mac's main output volume, so a notification that arrives mid-take is quieter too.
+
+### Same computer vs. separate computers
+
+- **Hermes and the Desktop app on the same Mac.** Nothing to install: the Hermes server sets the volume (`osascript`)
+  through the plugin's own `/api/plugins/better-voice/duck/*` routes. Settings shows "✓ Works on this computer".
+- **Hermes on another machine** (for example a Mac mini you reach from a laptop). The server can't change your laptop's
+  volume, so the laptop needs a small **helper**. Settings shows "Needs a small helper on this computer" and a
+  **Set up** button:
+  1. **Set up** opens a new chat with a ready-made request. Press Enter, then approve the one command the agent runs
+     on your laptop. It uses Hermes's "Execution on this computer"; the plugin's `better-voice-helper` skill tells the
+     agent the exact steps.
+  2. Settings switches to "✓ Connected (v1.0)" within a couple of seconds.
+  3. **Update**, **Repair** and **Remove** work the same way.
+  4. **Copy command** puts the same one-line command on your clipboard, if you'd rather paste it into Terminal
+     yourself (or execution on your computer is off).
+
+**What the helper is:**
+- a Perl script that ships with macOS's built-in Perl, inside this plugin's desktop folder
+  (`~/.hermes/desktop-plugins/better-voice/helper/`);
+- run as a LaunchAgent, with no compiler, no download and no `sudo`;
+- listening on `127.0.0.1:47821` only, and answering only Better Voice (a key the plugin generates and gives it at
+  install). It refuses requests from web pages.
+
+**Where it lives:**
+- `~/Library/Application Support/Better Voice/helper/`
+- `~/Library/LaunchAgents/com.familiarcow.better-voice-helper.plist`
+
+**Removing it.** Click **Remove**, or run:
+
+```bash
+bash ~/.hermes/desktop-plugins/better-voice/helper/uninstall.sh
+```
+
+Or by hand:
+
+```bash
+launchctl bootout gui/$(id -u)/com.familiarcow.better-voice-helper
+rm ~/Library/LaunchAgents/com.familiarcow.better-voice-helper.plist
+rm -r ~/Library/Application\ Support/Better\ Voice/helper
+```
+
+If the helper hears nothing from Better Voice for 30 days, it removes itself.
 
 ---
 
 ## Privacy & limits
 
-- **Local only:** zero external network requests at runtime; only `setup_runtime.py` downloads models when you run it.
+- **Local only:** zero external network requests at runtime; only `setup_runtime.py` downloads models when you run it. The optional audio helper talks to `127.0.0.1` only.
 - **Spooling:** ended takes (up to 10 minutes / 20 MB each) are spooled to `$HERMES_HOME/better-voice/spool/` (directory `0700`, files `0600`) so they survive a crash or restart. Spool files are deleted as soon as the desktop acknowledges delivery (or after 24 hours). Undelivered finished text is retained in memory for up to 6 hours for Restore; raw PCM buffers are freed as soon as transcription finishes or is cancelled.
 - **Known limits:**
   - Mic and Send button detection rely on English ARIA labels; if a label isn't matched, stock Hermes controls still work.
@@ -164,7 +227,7 @@ Open **Settings → Plugins → Better Voice** (or `⌘K` → **Better Voice: se
 
 ## Tests
 
-Gateway engine and hardening tests (pass any short 16 kHz mono WAV):
+Gateway engine and hardening tests (pass a 16 kHz mono WAV of about 10 s; much shorter clips fail the live-partials checks):
 
 ```bash
 python tests/smoke.py your.wav                          # the configured/auto engine pair
@@ -172,6 +235,17 @@ python tests/smoke.py --final faster-whisper your.wav   # the in-process fallbac
 python tests/smoke.py --preview moonshine your.wav
 python tests/engines.py your.wav                        # routing, fallback, timeout kill/respawn, ETA per engine
 python tests/hardening.py your.wav
+```
+
+"Lower other audio" tests. On a Mac, `--real` and `tests/helper.py` change the real output volume briefly and always
+restore it:
+
+```bash
+python tests/duck.py [--real]            # gateway routes: relative level, lease, crash restore, manual change
+python3 tests/helper.py [--fake] [--launchagent] [--self-remove]   # the laptop helper (test copy on other ports)
+node tests/duck_client.mjs               # the desktop client's hold/renew/release sequence and mode choice
+python tests/skill.py                    # the setup skill is registered and matches plugin.js
+python3 tests/no_raw_bridge.py           # plugin.js and the helper never touch Desktop's raw renderer bridge
 ```
 
 ---
@@ -183,6 +257,8 @@ hermes plugins disable better-voice
 hermes config set stt.provider <previous-provider>
 rm -rf ~/.hermes/desktop-plugins/better-voice
 ```
+
+If you set up the audio helper, remove it first (Settings → **Remove**, or `uninstall.sh` as shown above).
 
 ---
 

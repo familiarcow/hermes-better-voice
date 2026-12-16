@@ -19,6 +19,8 @@
  *  - Only sends a message when you press Enter during a take, or with auto-send on. Replaces hold-to-talk +
  *    voice-hud (remove those; they would conflict).
  *  - If the backend is unreachable, this plugin stops intercepting and the stock mic works as usual.
+ *  - Optional (macOS, off by default): lower other audio while dictating, to a % of the current volume. Same computer:
+ *    the plugin's /duck routes; gateway elsewhere: a 127.0.0.1 helper set up from Settings (see createDucker).
  * Local only: audio goes to your own gateway, nothing else. Plain ESM, no eval, scoped timers/listeners.
  */
 import {
