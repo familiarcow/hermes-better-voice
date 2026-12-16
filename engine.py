@@ -177,7 +177,7 @@ def _final_chain(model=None, prompt=None, language=None):
             _warn_once('stt.better_voice.final_backend=%r is not a known engine; using auto', b)
     if prof.get('backend') in bk.FINAL:
         order.append(prof['backend'])
-    order += [n for n in bk.FINAL_AUTO_ORDER] + ['faster-whisper']
+    order.append('faster-whisper')  # no profile (setup never ran the new way) = the pre-registry behaviour
     others = {m for n, e in bk.FINAL.items() if n != 'faster-whisper' for m in e['models']}
 
     def fw_model(m):

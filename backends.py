@@ -53,11 +53,49 @@ FINAL = {
         'est': {'window_s': 4.0, 'load_s': 3.0},   # first-guess timings before this machine has measured any
         'licence': 'MIT / MIT',
     },
+    'mlx-whisper': {
+        'label': 'Whisper on the Apple GPU (mlx-whisper)',
+        'venv': 'venv-mlx',
+        'python': ['3.12', '3.13', '3.11', '3.10'],   # numba/llvmlite lag new Pythons; 3.12 is what was benchmarked
+        # mlx-whisper declares torch as a dependency but never imports it at runtime: install it --no-deps and pin
+        # what it really imports (versions as benchmarked in the STT spike, 2026-12-15).
+        'packages': ['mlx==0.32.5', 'mlx-metal==0.32.5', 'numpy==2.5.5', 'numba==0.68.1', 'llvmlite==0.50.0',
+                     'scipy==1.18.1', 'tiktoken==0.14.0', 'regex==2026.12.10', 'requests==2.34.2', 'tqdm==4.70.2',
+                     'more-itertools==11.2.1', 'huggingface-hub==2.7.0'],
+        'no_deps': ['mlx-whisper==0.4.3'],
+        'worker': 'workers/final_mlx_whisper.py',
+        'whisper': True,
+        'prompt': True,
+        'languages': 'all',
+        'models': {
+            'large-v3-turbo': {
+                'source': 'hf', 'repo': 'mlx-community/whisper-large-v3-turbo',
+                'revision': 'a4aaeec0636e6fef84abdcbe3544cb2bf7e9f6fb', 'size': 1_613_977_880,
+                'files': {
+                    'config.json': ('b34fc29e4e11e0a25e812775dd67f4dd16fc2c8eb43d28ae25ff7d660ecb6379', 268),
+                    'weights.safetensors': ('951ed3fc1203e6a62467abb2144a96ce7eafca8fa77e3704fdb8635ff3e7f8a6', 1_613_977_612),
+                },
+            },
+            'large-v3-turbo-q4': {
+                'source': 'hf', 'repo': 'mlx-community/whisper-large-v3-turbo-q4',
+                'revision': '660c343bbf4e52ac257f0b7d952e5388e6f93bef', 'size': 463_665_005,
+                'files': {
+                    'config.json': ('538e24557b8f9bc504700add5e7bbe32087c2353001ff563e64772ad4398671a', 341),
+                    'weights.npz': ('862bbc832b05f3f4ec19dd632b701d61a6d3f5c7906360a10d72a79870642a80', 463_664_664),
+                },
+            },
+        },
+        'default_model': 'large-v3-turbo',
+        'low_ram_model': 'large-v3-turbo-q4',          # Apple Silicon with <= 8 GB
+        'platforms': {'os': ['darwin'], 'arch': ['arm64'], 'macos_min': 14},
+        'est': {'window_s': 0.35, 'load_s': 3.0},       # warm ~0.26-0.39 s per take on an M6; load = spawn + warm-up
+        'licence': 'MIT / MIT',
+    },
 }
 
-# auto-pick order when the manifest has no usable profile (first installed wins)
+# auto-pick order when the manifest has no usable profile (first installed + supported wins)
 PREVIEW_AUTO_ORDER = ['moonshine']
-FINAL_AUTO_ORDER = ['faster-whisper']
+FINAL_AUTO_ORDER = ['mlx-whisper', 'faster-whisper']
 
 
 def entry(kind, name):
