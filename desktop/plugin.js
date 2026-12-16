@@ -706,6 +706,63 @@ export function lastTakeText(last) {
   return `Preview: ${p}. Final: ${f}.`
 }
 
+// ── per-agent scope (chat switching) ──
+// Hermes Desktop sends every plugin REST call to the agent that OWNS the focused chat (apps/desktop/src/api/plugins.ts
+// pluginRequestScope/pluginRest). An agent whose profile lacks this plugin answers 404 for every route, so readiness is
+// cached per (connection, profile) scope, never globally. A scope never checked is not ready (fail closed).
+export const scopeKeyOf = (connectionId, profile) => `${connectionId || ''}|${profile || ''}`
+const NOT_FOUND = /\b404\b|not found/i
+export function scopeHealth() {
+  const m = new Map() // scope key -> { healthy, missing, fails }
+  return {
+    get: key => m.get(key) || null,
+    ready: key => !!m.get(key)?.healthy,
+    known: key => m.has(key),
+    // r: the /health reply; err: the thrown error (one or the other)
+    record(key, r, err) {
+      const prev = m.get(key) || { healthy: false, missing: false, fails: 0 }
+      let next
+      if (err === undefined) {
+        const ok = !!r?.ok
+        next = { healthy: ok, missing: false, fails: ok ? 0 : prev.fails + 1 }
+      } else {
+        const missing = NOT_FOUND.test(String(err?.message || err)) // this agent has no better-voice routes
+        const fails = prev.fails + 1
+        // a 404 is definitive; one transient network error keeps a scope that was ready, two do not
+        next = { healthy: !missing && prev.healthy && fails < 2, missing, fails }
+      }
+      m.set(key, next)
+      return next
+    },
+    clear: () => m.clear()
+  }
+}
+// Same chat? a, b: { stored, addr } (durable stored id / runtime id; both null = the fresh draft). Either id
+// matching is enough, so a runtime id appearing later for the same stored chat is not a switch.
+export function sameChat(a, b) {
+  const as = a?.stored || null, aa = a?.addr || null, bs = b?.stored || null, ba = b?.addr || null
+  if (as && bs) return as === bs
+  if (aa && ba) return aa === ba
+  return !as && !aa && !bs && !ba
+}
+// What a chat change does to a take ('gone' = its tile composer left the DOM). 'discard': still recording (no send,
+// no insert); 'detach': transcribing/landing for a chat that is no longer focused (never sent; lands only in its own
+// chat's draft, by address); 'keep': unaffected.
+export function takeFate(t, focused, gone = false) {
+  if (!t || t.aborted || (!gone && sameChat(t, focused))) return 'keep'
+  if (t.state === 'recording') return 'discard'
+  if (t.state === 'processing' || t.state === 'ready' || t.state === 'inserting') return 'detach'
+  return 'keep'
+}
+// A send (auto-send or queued Enter) only ever goes into the chat that is focused now, never for a detached take.
+export const maySend = (chat, focused, detached = false) => !detached && sameChat(chat, focused)
+// Inline row text for an agent whose gateway has no better-voice routes.
+export function missingText(profile, gatewayProfile) {
+  if (profile && gatewayProfile && profile !== gatewayProfile)
+    return `Better Voice isn't set up for the ${profile} agent, so dictation is off in its chats.`
+  return 'Better Voice is turned off on the Hermes server (an update can do this). Run: hermes plugins enable better-voice'
+}
+
 export default {
   id: ID,
   name: 'Better Voice',
@@ -721,6 +778,31 @@ export default {
     }
     const root = rootEl()
     let disposed = false
+
+    // the agent whose backend ctx.rest reaches right now (= the focused chat's owner) and the focused chat
+    const rd = (a, d = null) => {
+      try {
+        return a?.get?.() ?? d
+      } catch {
+        return d
+      }
+    }
+    const scopeNow = () => {
+      const o = rd(host.state?.focusedSessionOwner)
+      const profile = o?.profile || rd(host.state?.profile, '') || ''
+      return { key: scopeKeyOf(o?.connectionId || rd(host.state?.connectionId, ''), profile), profile }
+    }
+    const chatNow = () => ({ stored: rd(host.state?.focusedStoredSessionId), addr: rd(host.state?.focusedSessionId) })
+    const health = scopeHealth()
+    const notices = new Map() // scope key -> inline row text (a take that could not start); missing routes are derived
+    const noticeOff = new Set() // scope keys whose row was dismissed (this app session)
+    // a call for a take of another agent waits until that agent's chat is focused again (ctx.rest can't address it)
+    const later = new Map() // scope key -> [fn]
+    const forScope = (t, fn) => {
+      if (!t.scope || t.scope === scopeNow().key) return fn()
+      if (!later.has(t.scope)) later.set(t.scope, [])
+      later.get(t.scope).push(fn)
+    }
 
     // persistent client id (survives app restarts) so results that finished while we were gone can be found again
     let CLIENT = ''
@@ -1312,6 +1394,7 @@ export default {
         target,
         addr,
         stored,
+        scope: scopeNow().key, // its backend: network calls pause while another agent's chat is focused
         t0: Date.now(),
         pcm: new Int16Array(16000 * 30),
         n: 0,
@@ -1336,6 +1419,7 @@ export default {
 
     const startTake = async (target, hold) => {
       if (!S.healthy || S.recording || starting) return false
+      const scope0 = scopeNow().key
       starting = true
       stopWanted = false
       discardWanted = false
@@ -1349,6 +1433,7 @@ export default {
       }
       starting = null
       if (S.recording) return false
+      if (scopeNow().key !== scope0 || !S.healthy) return false // the chat changed to another agent while the mic opened
       if (discardWanted) {
         discardWanted = false
         return false
@@ -1400,7 +1485,7 @@ export default {
         // accidental tap/hold: drop it
         t.state = 'inserted'
         t.outcome = 'dropped'
-        api(`/takes/${t.id}`, { method: 'DELETE' }).catch(() => {})
+        dropRemote(t)
         S.takes = S.takes.filter(x => x !== t)
         settleSends()
       } else {
@@ -1417,15 +1502,66 @@ export default {
 
     // best-effort server-side cancel; also used when an in-flight request lands after an abort
     const dropRemote = t => {
-      api(`/takes/${t.id}`, { method: 'DELETE' }).catch(() => {})
+      forScope(t, () => api(`/takes/${t.id}`, { method: 'DELETE' }).catch(() => {}))
+    }
+
+    // End a take cleanly: no row, no insert, no send. 'unreachable' keeps its audio for ⌘K → retry failed dictations.
+    const endTake = (t, why) => {
+      if (disposed || t.aborted) return
+      if (t === S.recording) {
+        stopTake('discard')
+        if (hold) clearTimeout(hold.timer)
+        hold = null // the trigger's release now does nothing
+        micG = null
+      }
+      t.aborted = true
+      if (why === 'unreachable' && t.n / 16000 >= MIN_TAKE_S) {
+        t.state = 'failed'
+        S.failed.push(t)
+      } else {
+        t.state = 'cancelled'
+        t.outcome = 'dropped'
+        if (why !== 'missing') dropRemote(t)
+      }
+      S.takes = S.takes.filter(x => x !== t)
+      settleSends()
+      drain()
+      notify()
+    }
+    // The very first call of a take failed. A 404 = this agent has no better-voice routes; anything else is
+    // re-checked with /health, and the take ends unless the backend answers. Returns true if the take ended.
+    const startFailed = async (t, e) => {
+      if (NOT_FOUND.test(String(e?.message || e))) {
+        health.record(t.scope, null, e)
+        syncScope()
+        endTake(t, 'missing')
+        return true
+      }
+      await checkHealth()
+      if (t.aborted || health.ready(t.scope)) return false
+      notices.set(t.scope, 'Better Voice could not reach its backend, so that dictation stopped. Its audio is kept: ⌘K → "Better Voice: retry failed dictations".')
+      noticeOff.delete(t.scope)
+      endTake(t, 'unreachable')
+      return true
     }
 
     const pump = async t => {
       let backoff = 500
       while (!disposed && !t.aborted && t.state !== 'inserted') {
+        if (t.scope !== scopeNow().key) {
+          await sleep(500) // another agent's chat is focused: its backend doesn't have this take
+          continue
+        }
         try {
           if (!t.created) {
-            await api('/takes', { method: 'POST', body: { take_id: t.id, client_id: CLIENT, sample_rate: 16000 } })
+            try {
+              await api('/takes', { method: 'POST', body: { take_id: t.id, client_id: CLIENT, sample_rate: 16000 } })
+            } catch (e) {
+              const first = !t.startChecked
+              t.startChecked = true
+              if (first && !t.aborted && !disposed && (await startFailed(t, e))) return
+              throw e
+            }
             t.created = true
             if (t.aborted) return dropRemote(t) // the create may have landed after abort's DELETE
           }
@@ -1647,6 +1783,7 @@ export default {
         const left = t.etaEnd ? t.etaEnd - Date.now() : 1e9
         await sleep(left < 900 ? 200 : 700)
         if (disposed || t.aborted) return
+        if (t.scope !== scopeNow().key) continue // another agent's chat is focused: wait for this take's own
         if (overdue(t)) return abort(t, 'timeout')
         try {
           const r = await api(`/takes/${t.id}`)
@@ -1753,6 +1890,7 @@ export default {
     const sendNow = async (target, addr, stored) => {
       const key = sendKey(target, addr)
       if (sending.has(key)) return
+      if (!maySend({ stored, addr }, chatNow())) return // the user moved to another chat: never send (text stays in the draft)
       sending.add(key)
       const sid = sidOf(addr)
       const deadline = Date.now() + SEND_RETRY_MS
@@ -1891,7 +2029,7 @@ export default {
       if (!P().autoSend || disposed) return
       const seen = new Set()
       for (const t of list) {
-        if (t.restored || t.edited) continue // restored dictations and in-place replacements are never auto-sent
+        if (t.restored || t.edited || t.detached) continue // restored, in-place replacements, other chat: never auto-sent
         const key = sendKey(t.target, t.addr)
         if (seen.has(key) || queues.has(key) || sending.has(key)) continue
         seen.add(key)
@@ -2156,7 +2294,9 @@ export default {
       }
       t.landAt = null
       try {
-        ok = placeAtSelection(t) || (await host.composer.insertText(t.addr, t.text, { mode: P().insertStyle }))
+        // a detached take is addressed to its own chat only (null would mean "whichever composer is active")
+        const to = t.detached ? sidOf(t.addr) : t.addr
+        ok = placeAtSelection(t) || (await host.composer.insertText(to, t.text, { mode: P().insertStyle }))
       } catch {
         ok = false
       }
@@ -2165,7 +2305,7 @@ export default {
         t.state = 'inserted'
         t.outcome = 'inserted'
         justInserted.push(t)
-        api(`/takes/${t.id}/ack`, { method: 'POST' }).catch(() => {})
+        forScope(t, () => api(`/takes/${t.id}/ack`, { method: 'POST' }).catch(() => {}))
         return true
       }
       if (++t.tries > 300) {
@@ -2177,7 +2317,7 @@ export default {
         toast('Dictation copied to clipboard (its chat was not open)', 'warning')
         t.state = 'inserted'
         t.outcome = 'dropped' // not in the composer: a queued send must not fire
-        api(`/takes/${t.id}/ack`, { method: 'POST' }).catch(() => {}) // delivered: don't offer it again on restore
+        forScope(t, () => api(`/takes/${t.id}/ack`, { method: 'POST' }).catch(() => {})) // delivered: don't offer it again on restore
         return true
       }
       return false
@@ -2209,7 +2349,7 @@ export default {
                 break
               }
             } else if (t.state === 'failed' || t.state === 'empty' || t.state === 'cancelled') {
-              if (t.state === 'empty') api(`/takes/${t.id}/ack`, { method: 'POST' }).catch(() => {})
+              if (t.state === 'empty') forScope(t, () => api(`/takes/${t.id}/ack`, { method: 'POST' }).catch(() => {}))
               t.state = 'inserted'
               t.outcome = 'dropped'
             } else break // recording / processing: later takes wait for this one
@@ -2284,6 +2424,7 @@ export default {
           seq: ++seqN,
           target: null,
           addr,
+          scope: scopeNow().key,
           t0: Date.now(),
           n: 0,
           stopped: true,
@@ -2312,29 +2453,101 @@ export default {
       }
     })
 
-    // ── health / fallback ──
-    let healthFails = 0
+    // ── health / fallback (per agent scope: S.healthy / S.serverOff mirror the focused chat's agent) ──
+    let scopeSeen = null
+    const syncScope = () => {
+      const s = scopeNow()
+      const h = health.get(s.key)
+      S.healthy = !!h?.healthy
+      S.serverOff = !!h?.missing // route gone: plugin off on the server, or this agent doesn't have it
+      if (s.key === scopeSeen) return
+      scopeSeen = s.key
+      if (!health.known(s.key)) checkHealth() // never checked: not ready until it answers
+      const fns = later.get(s.key)
+      later.delete(s.key)
+      for (const fn of fns || []) fn() // deletes/acks held for this agent
+    }
     const checkHealth = async () => {
+      const key = scopeNow().key // the scope this request goes to (read synchronously, like pluginRest)
       try {
         const r = await api('/health')
-        S.healthy = !!r?.ok
-        S.serverOff = false
-        healthFails = S.healthy ? 0 : healthFails + 1
-        if (S.healthy && !orphansChecked) {
-          orphansChecked = true
-          announceOrphans()
+        if (health.record(key, r).healthy) {
+          notices.delete(key)
+          if (!orphansChecked) {
+            orphansChecked = true
+            announceOrphans()
+          }
         }
       } catch (err) {
-        S.serverOff = /404|not found/i.test(String((err && err.message) || err)) // route gone: Hermes switched the plugin off
-        healthFails++
-        if (healthFails >= 2) S.healthy = false
+        health.record(key, null, err)
       }
+      syncScope()
       notify()
     }
-    checkHealth()
+    syncScope()
     ctx.setInterval(() => {
       if (document.visibilityState === 'visible') checkHealth()
     }, 60_000)
+
+    // ── chat switching: a take belongs to the chat it started in ──
+    // recording → discarded (nothing sent or inserted); transcribing / landing → detached: never sent, inserted only
+    // into its own chat's draft (by address; it waits there until that chat is open, then the clipboard fallback);
+    // auto-send countdowns and queued sends for the old chat are cancelled.
+    let chatSeen = chatNow()
+    let chatTimer = 0
+    // the composer the focused chat is typed in: its tile when one is open, else the primary composer
+    const focusedTarget = () => {
+      const s = rd(host.state?.focusedStoredSessionId)
+      return s && document.querySelector(`[data-composer-target="${CSS.escape(`tile:${s}`)}"]`) ? `tile:${s}` : 'main'
+    }
+    const tileGone = t =>
+      typeof t.target === 'string' && t.target.startsWith('tile:') && !document.querySelector(`[data-composer-target="${CSS.escape(t.target)}"]`)
+    const checkChat = () => {
+      if (disposed) return
+      syncScope()
+      const now = chatNow()
+      const moved = !sameChat(now, chatSeen)
+      chatSeen = now
+      if (moved) {
+        disarmHold()
+        if (starting && !S.recording) discardWanted = true // the mic is still opening for the old chat
+      }
+      let changed = false
+      for (const t of [...S.takes]) {
+        const fate = takeFate(t, now, tileGone(t))
+        if (fate === 'discard') {
+          endTake(t, 'switch')
+          changed = true
+        } else if (fate === 'detach' && !t.detached) {
+          t.detached = true
+          changed = true
+        }
+      }
+      for (const [key, q] of [...queues]) if (!maySend(q.carrier, now, q.carrier.detached)) unqueue(key)
+      for (const cd of [...countdowns.values()]) if (!maySend(cd, now)) cancelCountdown(cd.key)
+      if (changed) drain()
+      if (changed || moved) notify()
+    }
+    const onFocusChange = () => {
+      syncScope()
+      notify()
+      clearTimeout(chatTimer)
+      chatTimer = setTimeout(() => {
+        chatTimer = 0
+        checkChat()
+      }, 300) // let focus settle (a click into another tile moves it in steps)
+    }
+    const unlisten = []
+    for (const a of [host.state?.focusedSessionOwner, host.state?.focusedStoredSessionId, host.state?.focusedSessionId, host.state?.profile, host.state?.connectionId]) {
+      try {
+        if (typeof a?.listen === 'function') unlisten.push(a.listen(onFocusChange))
+      } catch {
+        /* atom unavailable */
+      }
+    }
+    ctx.setInterval(() => {
+      if (!chatTimer && (S.recording || S.takes.length || countdowns.size || queues.size)) checkChat() // backstop: tile closed, missed event
+    }, 1000)
 
     // ── gestures ──
     // One hold gesture at a time. It remembers the key/button that armed it, so changing the trigger in settings
@@ -2553,6 +2766,8 @@ export default {
         t.stopAt = Date.now() // fresh auto-abort window for the retry
         startProg() // progress bar starts on a local guess; the server estimate refines it
         t.aborted = false
+        t.scope = scopeNow().key // retried through the agent focused now
+        if (!sameChat(t, chatNow())) t.detached = true // lands in its own chat's draft, never sent
         S.takes.push(t)
         try {
           await recover(t)
@@ -2674,7 +2889,7 @@ export default {
         setTarget(ref.current?.closest?.(COMPOSER)?.dataset?.composerTarget ?? null)
         return () => subs.delete(set)
       }, [])
-      const rows = target ? S.takes.filter(t => t.target === target && (t.state === 'recording' || t.state === 'processing')).sort((x, y) => x.seq - y.seq) : []
+      const rows = target ? S.takes.filter(t => t.target === target && !t.detached && (t.state === 'recording' || t.state === 'processing')).sort((x, y) => x.seq - y.seq) : []
       const hasRec = rows.some(t => t.state === 'recording')
       useEffect(() => {
         if (hasRec) levelStale = true // a .lw-ic icon just mounted: the meter picks it up on its next frame
@@ -2812,13 +3027,36 @@ export default {
             })
           })
         : []
+      // one inline row for the focused chat's agent: its gateway has no better-voice routes, or a take could not start
+      const sc = scopeNow()
+      const note = S.serverOff && !S.healthy ? missingText(sc.profile, rd(host.state?.gatewayProfile, '')) : notices.get(sc.key)
       const offRow =
-        target && S.serverOff && !S.healthy
-          ? jsx('div', {
+        target && note && !noticeOff.has(sc.key) && target === focusedTarget()
+          ? jsxs('div', {
               key: 'off',
               role: 'status',
               className: 'lw-row mr-10 mb-2 flex items-start gap-2 rounded-xl border border-border/55 bg-muted/55 px-3 py-2 text-xs text-muted-foreground',
-              children: 'Better Voice is turned off on the Hermes server (an update can do this). Run: hermes plugins enable better-voice'
+              children: [
+                jsx('span', { key: 't', className: 'min-w-0 flex-1', children: note }),
+                jsx('button', {
+                  key: 'c',
+                  type: 'button',
+                  'aria-label': 'Dismiss',
+                  title: 'Dismiss',
+                  className: 'pointer-events-auto -mr-1 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground hover:bg-foreground/10 hover:text-foreground',
+                  style: { pointerEvents: 'auto' },
+                  onPointerDown: e => e.stopPropagation(),
+                  onMouseDown: e => e.stopPropagation(),
+                  onClick: e => {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    noticeOff.add(sc.key)
+                    notices.delete(sc.key)
+                    notify()
+                  },
+                  children: jsx(XIcon, {})
+                })
+              ]
             })
           : null
       return jsx('div', { ref, 'data-lw-bar': '', style: { display: 'contents' }, children: [offRow, bar, ...sendRows] })
@@ -3580,6 +3818,10 @@ export default {
       })
       subs.clear()
       restoring.clear()
+      clearTimeout(chatTimer)
+      for (const off of unlisten.splice(0)) off?.()
+      later.clear()
+      health.clear()
       S.healthy = false
       S.serverOff = false
       S.recording = null
