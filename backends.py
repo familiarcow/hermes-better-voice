@@ -270,3 +270,28 @@ def read_manifest(rt):
         return d if isinstance(d, dict) else {}
     except Exception:
         return {}
+
+
+SHARED_RUN = 'run'              # runtime_dir(<Hermes root>)/run: the shared speech engine's socket dir (shared_engine.py)
+
+
+def runtime_dir(home):
+    """The runtime dir (venvs, models, spool) under a Hermes home: better-voice/, or the pre-rename live-whisper/ when
+    that is all there is. A better-voice/ that holds only the shared engine's run/ dir does not count as an install."""
+    home = Path(home)
+    new, old = home / 'better-voice', home / 'live-whisper'
+    if old.exists() and not has_runtime(new):
+        return old
+    return new
+
+
+def has_runtime(d):
+    try:
+        return any(p.name != SHARED_RUN for p in Path(d).iterdir())
+    except OSError:
+        return False
+
+
+def has_engines(rt):
+    """Setup installed at least one engine here (registry install, or the pre-registry Moonshine venv)."""
+    return bool(read_manifest(rt).get('installed')) or (Path(rt) / 'venv').is_dir()
