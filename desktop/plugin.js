@@ -496,6 +496,20 @@ const sleep = ms => new Promise(r => setTimeout(r, ms))
 const MIC_RE = /^(voice|stop|transcribing) dictation$/i
 const isMic = el => el instanceof HTMLButtonElement && MIC_RE.test((el.getAttribute('aria-label') || '').trim())
 const targetOf = el => el?.closest?.(COMPOSER)?.dataset?.composerTarget || 'main'
+// HUD mode (?win=hud) and the Portal composer fold the mic into a "Voice controls" menu; its dictation row
+// (role menuitemcheckbox, text Voice/Stop/Transcribing dictation) is the mic there (app/chat/composer/voice-menu.tsx).
+export const isDictationItemLike = (role, text) =>
+  (role === 'menuitemcheckbox' || role === 'menuitem') && MIC_RE.test(String(text || '').trim())
+export const isHudSearch = search => {
+  try {
+    return new URLSearchParams(search || '').get('win') === 'hud'
+  } catch {
+    return false
+  }
+}
+// The plugin's own settings key in ctx.storage (localStorage 'hermes.plugin.<id>.settings'): another window (the
+// HUD, or the main window) wrote it, so this window re-reads its settings.
+export const isSettingsStorageKey = key => typeof key === 'string' && /^hermes\.plugin\.[^.]+\.settings$/.test(key)
 const fmt = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`
 
 // ── shared store (one source of truth for the gestures, the queue, and every composer's bar) ──
@@ -772,6 +786,7 @@ export default {
     }
     const root = rootEl()
     let disposed = false
+    const IS_HUD = isHudSearch(typeof location === 'undefined' ? '' : location.search) // the HUD window (?win=hud)
 
     // persistent client id (survives app restarts) so results that finished while we were gone can be found again
     let CLIENT = ''
@@ -817,6 +832,7 @@ export default {
       html[data-lw="recording"] button[data-lw-mic]{color:#ef4444 !important;box-shadow:none !important}
       /* transcribing: the mic eases from recording red to the accent, then back to its normal colour when done */
       html[data-lw="busy"] button[data-lw-mic]{color:var(--ui-accent,var(--color-primary)) !important}
+      html[data-lw="recording"] [data-lw-dict]{color:#ef4444 !important}
       button[data-lw-mic]{transition:color var(--lw-base) var(--lw-standard),opacity var(--lw-fast) var(--lw-standard)}
       /* Mic -> waveform morph. The mic glyph shrinks into its capsule while five bars split out of the same
          spot and spread into a waveform; each bar pair follows its own frequency band of your voice
@@ -1016,6 +1032,10 @@ export default {
           levelStale = true
         }
         if (on) ensureWave(b)
+      }
+      for (const it of document.querySelectorAll('[role="menuitemcheckbox"]')) {
+        const on = isDictationItemLike(it.getAttribute('role'), it.textContent)
+        if (on !== it.hasAttribute('data-lw-dict')) on ? it.setAttribute('data-lw-dict', '') : it.removeAttribute('data-lw-dict')
       }
     }
     tagMics()
@@ -2375,7 +2395,7 @@ export default {
         healthFails = S.healthy ? 0 : healthFails + 1
         if (S.healthy && !orphansChecked) {
           orphansChecked = true
-          announceOrphans()
+          if (!IS_HUD) announceOrphans()
         }
       } catch (err) {
         S.serverOff = /404|not found/i.test(String((err && err.message) || err)) // route gone: Hermes switched the plugin off
@@ -2453,7 +2473,7 @@ export default {
         // Focus is on the chat/page, not a text field: the app would forward the keystroke into the composer as typed
         // text (and auto-repeat floods it with spaces). Take the key ourselves: focus the composer and start the hold.
         // Never steal it from real controls (buttons, links, inputs, other editors).
-        if (el.isContentEditable || el.closest('input, textarea, select, button, a[href], [role="button"], [role="textbox"], [contenteditable="true"], dialog, [role="dialog"]')) return
+        if (el.isContentEditable || el.closest('input, textarea, select, button, a[href], [role="button"], [role="textbox"], [contenteditable="true"], dialog, [role="dialog"], [role="menu"], [role="listbox"]')) return
         const box = document.querySelector(`${COMPOSER} [contenteditable="true"]`)
         if (!(box instanceof HTMLElement) || !box.closest(COMPOSER)) return
         if (e.repeat) {
@@ -2561,8 +2581,29 @@ export default {
       // quick tap while idle: stays recording (toggle mode); the next tap stops it
     }
 
+    // the folded voice menu's dictation row (HUD, Portal): Better Voice instead of the stock recorder. Only for a menu
+    // opened from a composer; anything else keeps its own behaviour. Radix runs pointer-up, Enter and Space on an
+    // item through click(), so catching click (capture, before React) covers all of them.
+    const dictItem = e => {
+      const it = e.target instanceof Element ? e.target.closest('[role="menuitemcheckbox"], [role="menuitem"]') : null
+      if (!it || !isDictationItemLike(it.getAttribute('role'), it.textContent)) return null
+      if (it.getAttribute('aria-disabled') === 'true' || it.hasAttribute('data-disabled')) return null
+      const id = it.closest('[role="menu"]')?.getAttribute('aria-labelledby')
+      const trig = id ? document.getElementById(id) : null
+      return trig && trig.closest(COMPOSER) ? { it, trig } : null
+    }
     const onClick = e => {
       if (!S.healthy) return
+      const di = dictItem(e)
+      if (di) {
+        eat(e)
+        if (S.recording) stopTake('release')
+        else {
+          ensureMic().catch(() => {})
+          startTake(targetOf(di.trig), false)
+        }
+        return
+      }
       const btn = micBtn(e)
       if (!btn) return
       e.preventDefault()
@@ -2880,14 +2921,31 @@ export default {
 
     // ── settings page: Settings → Plugins → Better Voice ──
     const update = patch => {
-      const prev = P()
-      const next = sanitize({ ...prev, ...patch })
-      prefs.set(next)
+      const next = sanitize({ ...P(), ...patch })
       try {
         ctx.storage.set('settings', next)
       } catch {
         /* storage unavailable: applies until restart */
       }
+      applyPrefs(next)
+    }
+    // Settings changed in another window (the page lives in the main window; the HUD runs its own copy of this
+    // plugin): the browser's storage event carries it here, so the HUD follows without a reload.
+    ctx.addEventListener(window, 'storage', e => {
+      if (!isSettingsStorageKey(e.key) || !e.newValue) return
+      let saved = null
+      try {
+        saved = ctx.storage.get('settings', null)
+      } catch {
+        return
+      }
+      if (!saved || typeof saved !== 'object') return
+      const next = sanitize(saved)
+      if (JSON.stringify(next) !== JSON.stringify(P())) applyPrefs(next)
+    })
+    function applyPrefs(next) {
+      const prev = P()
+      prefs.set(next)
       applyHideVoice()
       applyAnim()
       // a not-yet-started hold of the old trigger is dropped; a started one still ends on its own key/button

@@ -14,7 +14,7 @@ src = src.replace(/^import \{[^}]*\} from 'react'\n/m, 'const useEffect=0,useRef
 src = src.replace(/^import \{[^}]*\} from 'react\/jsx-runtime'\n/m, 'const jsx=0,jsxs=0\n')
 const dir = mkdtempSync(join(tmpdir(), 'bv-settings2-'))
 writeFileSync(join(dir, 'plugin.mjs'), src)
-const { classifyGateway, duckRowKind, createDucker, streamView, STREAM_CHOICES, engineView } = await import(
+const { classifyGateway, duckRowKind, createDucker, streamView, STREAM_CHOICES, engineView, isDictationItemLike, isHudSearch, isSettingsStorageKey } = await import(
   pathToFileURL(join(dir, 'plugin.mjs')).href
 )
 
@@ -128,6 +128,31 @@ check('no gateway/server/helper wording in settings text outside the helper row'
 check('helper row only rendered via DuckAudioRow', (settings.match(/jsx\(DuckStatus/g) || []).length === 1 && helperRow.includes("kind !== 'helper') return null"))
 check('Engines picks up the gateway location', /gatewayWhere\(\)\.then\(w => alive && setWhere\(w\)\)/.test(settings))
 check('stream row posts transcribe_while_recording', /onPick\('transcribe_while_recording', v\)/.test(settings))
+
+// ── 6. HUD mode ──
+for (const [role, text, want] of [
+  ['menuitemcheckbox', 'Voice dictation', true],
+  ['menuitemcheckbox', ' Stop dictation ', true],
+  ['menuitemcheckbox', 'Transcribing dictation', true],
+  ['menuitem', 'Voice dictation', true],
+  ['menuitemcheckbox', 'Speak replies', false],
+  ['menuitemcheckbox', 'Turn off dictation', false],
+  ['button', 'Voice dictation', false],
+  [null, null, false]
+])
+  check(`dictation menu row: ${role} "${text}" -> ${want}`, isDictationItemLike(role, text) === want)
+check('HUD window detected from ?win=hud', isHudSearch('?win=hud') && isHudSearch('?shell=redesign&win=hud'))
+check('other windows are not the HUD', !isHudSearch('') && !isHudSearch('?win=main') && !isHudSearch(undefined) && !isHudSearch('?win=hudx'))
+check('own settings key recognised', isSettingsStorageKey('hermes.plugin.better-voice.settings') && isSettingsStorageKey('hermes.plugin.bv2.settings'))
+check('other keys ignored', !isSettingsStorageKey('hermes.plugin.better-voice.clientId') && !isSettingsStorageKey('hermes.plugin.a.b.settings') &&
+  !isSettingsStorageKey('settings') && !isSettingsStorageKey(null))
+const onClickSrc = full.slice(full.indexOf('const onClick = e => {'), full.indexOf('const onBlur = () =>'))
+check('menu row handled before the mic button, and eaten', onClickSrc.indexOf('dictItem(e)') > 0 && onClickSrc.indexOf('dictItem(e)') < onClickSrc.indexOf('micBtn(e)') && /if \(di\) \{\s*eat\(e\)/.test(onClickSrc))
+check('menu row only when its menu was opened from a composer', /trig && trig\.closest\(COMPOSER\) \? \{ it, trig \} : null/.test(full))
+check('Space in an open menu never starts a hold', /\[role="menu"\], \[role="listbox"\]'\)\) return/.test(full))
+check('HUD skips the "from your last session" notice', /if \(!IS_HUD\) announceOrphans\(\)/.test(full))
+check('settings from another window apply live', /ctx\.addEventListener\(window, 'storage'/.test(full) && /applyPrefs\(next\)/.test(full))
+check('recording colour on the menu row', /html\[data-lw="recording"\] \[data-lw-dict\]\{color:#ef4444/.test(full))
 
 console.log(ok ? 'ALL PASS' : 'SOME FAILED')
 process.exit(ok ? 0 : 1)
