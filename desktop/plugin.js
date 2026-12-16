@@ -278,6 +278,65 @@ export function createDucker(deps) {
   return { resolve, start, stop, invalidate: () => (cache = null), get active() { return !!take } }
 }
 
+// ── Settings → Engines: pure view of the gateway's GET /engines report (tested in tests/engines_view.mjs) ──
+const ENGINE_NAMES = {
+  moonshine: 'Moonshine',
+  'sherpa-fastconformer': 'FastConformer (sherpa-onnx)',
+  'faster-whisper': 'faster-whisper (CPU)',
+  'mlx-whisper': 'Whisper on the Apple GPU (mlx)'
+}
+export const engineName = id => {
+  if (!id || id === 'none') return 'Off'
+  const [e, m] = String(id).split(':')
+  return m ? `${ENGINE_NAMES[e] || e} · ${m}` : ENGINE_NAMES[e] || e
+}
+const fmtSize = b => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b > 0 ? `${Math.round(b / 1e6)} MB` : '')
+// kind: 'preview' | 'final'. Returns the dropdown's choices (installed + supported only) and value, plus the notes
+// to show under it: config override, what is actually in use when that differs, and one missing engine to add.
+export function engineView(kind, report) {
+  const k = report && report.kinds && report.kinds[kind]
+  if (!k) return null
+  const opts = (k.options || []).filter(o => o.installed && o.supported)
+  const choices = opts.map(o => ({ id: o.id, label: engineName(o.id) + (o.id === k.recommended ? ' (recommended)' : '') }))
+  if (kind === 'preview') choices.push({ id: 'none', label: 'Off' + (k.recommended === 'none' ? ' (recommended)' : '') })
+  const has = id => choices.some(c => c.id === id)
+  const value = has(k.saved) ? k.saved : has(k.effective) ? k.effective : ''
+  const over = (k.overridden_by || []).map(s => `stt.better_voice.${s}`)
+  const missing = (k.options || []).filter(o => o.supported && !o.installed && o.command)
+  missing.sort((a, b) => (b.id === k.recommended) - (a.id === k.recommended))
+  let add = null
+  if (missing.length) {
+    const m = missing[0]
+    const rec = m.id === k.recommended
+    const size = fmtSize(m.size)
+    add = {
+      text:
+        `${rec ? 'Recommended for this machine' : 'Not installed'}: ${engineName(m.id)}${size ? ` (${size} download)` : ''}. ` +
+        'Add it by running this on the computer Hermes runs on' +
+        (missing.length > 1 ? ` (+${missing.length - 1} more: --list shows them):` : ':'),
+      command: m.command
+    }
+  }
+  return {
+    choices,
+    value,
+    override: over.length ? `Your Hermes config sets ${over.join(', ')}, which wins over this choice.` : '',
+    inUse: k.effective && k.effective !== value ? `In use now: ${engineName(k.effective)}` : '',
+    add
+  }
+}
+// "Last take" line from report.last ({preview, final, fallback, source, error}), or '' before any dictation.
+export function lastTakeText(last) {
+  if (!last || !last.at) return ''
+  const p = last.preview ? engineName(last.preview) : 'no live preview'
+  const f = last.final
+    ? engineName(last.final) + (last.fallback ? ' (fallback: the chosen engine failed)' : '')
+    : last.source === 'preview'
+      ? `none: kept the preview text${last.error ? ` (${last.error})` : ''}`
+      : `failed${last.error ? ` (${last.error})` : ''}`
+  return `Preview: ${p}. Final: ${f}.`
+}
+
 export default {
   id: ID,
   name: 'Better Voice',
@@ -2414,6 +2473,138 @@ export default {
         ]
       })
     }
+    // Settings → Engines: which installed engine does the live preview and which the final text (gateway /engines).
+    const ENGINE_ERRORS = {
+      preview_not_installed: 'That preview engine is not installed on the Hermes computer.',
+      final_not_installed: 'That final engine is not installed on the Hermes computer.',
+      manifest_unreadable: "Couldn't read backends.json on the Hermes computer; run setup_runtime.py --check there."
+    }
+    function EngineCommand({ command }) {
+      const [copied, setCopied] = useState(false)
+      return jsxs('div', {
+        className: 'mt-1 flex items-center gap-2',
+        children: [
+          jsx('code', { key: 'c', className: 'min-w-0 select-all break-all rounded bg-muted px-1.5 py-0.5 text-[11px]', children: command }),
+          jsx(Button, {
+            key: 'b',
+            type: 'button',
+            size: 'sm',
+            variant: 'ghost',
+            onClick: async () => {
+              if (await copyText(command)) {
+                setCopied(true)
+                setTimeout(() => setCopied(false), 2000)
+              }
+            },
+            children: copied ? 'Copied' : 'Copy'
+          })
+        ]
+      })
+    }
+    function EnginePick({ kind, title, description, report, busy, onPick }) {
+      const v = engineView(kind, report)
+      if (!v) return null
+      const notes = [v.override, v.inUse].filter(Boolean)
+      return jsxs('div', {
+        children: [
+          jsx(ListRow, {
+            key: 'row',
+            title,
+            description,
+            action: jsxs('select', {
+              value: v.value,
+              disabled: busy || !v.choices.length,
+              'aria-label': title,
+              className: 'h-8 max-w-72 rounded-md border border-border bg-background px-2 text-xs',
+              onChange: e => onPick(kind, e.target.value),
+              children: [
+                v.value ? null : jsx('option', { key: '', value: '', disabled: true, children: 'Choose…' }),
+                ...v.choices.map(c => jsx('option', { key: c.id, value: c.id, children: c.label }))
+              ]
+            })
+          }),
+          notes.length || v.add
+            ? jsxs('div', {
+                key: 'notes',
+                className: '-mt-1 mb-2 text-xs text-muted-foreground',
+                children: [
+                  ...notes.map((n, i) => jsx('div', { key: `n${i}`, children: n })),
+                  v.add ? jsx('div', { key: 'add', children: v.add.text }) : null,
+                  v.add ? jsx(EngineCommand, { key: 'cmd', command: v.add.command }) : null
+                ]
+              })
+            : null
+        ]
+      })
+    }
+    function Engines() {
+      const [report, setReport] = useState(null)
+      const [err, setErr] = useState('')
+      const [busy, setBusy] = useState(false)
+      useEffect(() => {
+        let alive = true
+        const load = async () => {
+          try {
+            const r = await api('/engines')
+            if (alive) {
+              setReport(r)
+              setErr('')
+            }
+          } catch {
+            if (alive) setErr("Couldn't reach Better Voice on the Hermes gateway.")
+          }
+        }
+        load()
+        const id = setInterval(load, 10000) // keeps "Last take" current while the page is open
+        return () => {
+          alive = false
+          clearInterval(id)
+        }
+      }, [])
+      const onPick = async (kind, id) => {
+        setBusy(true)
+        setErr('')
+        try {
+          setReport(await api('/engines', { method: 'POST', body: { [kind]: id } }))
+        } catch (e) {
+          const code = Object.keys(ENGINE_ERRORS).find(c => String(e?.message || e).includes(c))
+          setErr(code ? ENGINE_ERRORS[code] : "Couldn't save the engine choice.")
+        } finally {
+          setBusy(false)
+        }
+      }
+      if (!report)
+        return jsx('div', { className: 'py-2 text-xs text-muted-foreground', children: err || 'Checking engines…' })
+      const last = lastTakeText(report.last)
+      return jsxs('div', {
+        children: [
+          jsx(EnginePick, {
+            key: 'p',
+            kind: 'preview',
+            title: 'Live preview engine',
+            description: 'Streams words into the dictation row while you speak. Fast and approximate; the final text replaces it.',
+            report,
+            busy,
+            onPick
+          }),
+          jsx(EnginePick, {
+            key: 'f',
+            kind: 'final',
+            title: 'Final engine',
+            description: 'Makes the text that lands in the composer when you stop. Applies from the next take; no restart.',
+            report,
+            busy,
+            onPick
+          }),
+          jsx(ListRow, {
+            key: 'last',
+            title: 'Last take',
+            description: last || 'No dictation since the Hermes gateway started.'
+          }),
+          err ? jsx('div', { key: 'e', role: 'alert', className: 'text-xs text-muted-foreground', children: err }) : null
+        ]
+      })
+    }
     // A titled group of rows (same look as Hermes's own settings section headings).
     const Section = (key, title, rows) =>
       jsxs('section', {
@@ -2488,6 +2679,7 @@ export default {
             action: seg(p.holdDelayMs, HOLD_CHOICES, ' ms', n => update({ holdDelayMs: n }))
           })
           ]),
+          Section('sEngines', 'Engines', [jsx(Engines, { key: 'engines' })]),
           Section('sSound', 'Sound', [
           jsx(ListRow, {
             key: 'beepSound',
