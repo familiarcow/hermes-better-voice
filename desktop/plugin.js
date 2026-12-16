@@ -21,6 +21,8 @@
  *    voice-hud (remove those; they would conflict).
  *  - Animations (Settings → Text, on by default; off under prefers-reduced-motion): new live words fade in from the
  *    accent, landed text glows briefly in the composer (CSS Custom Highlight API: no DOM change), rows slide in/out.
+ *  - Live corrections (with stt.better_voice.transcribe_while_recording on): the accurate engine's text for each
+ *    finished stretch replaces the fast preview's words in place; the not-yet-confirmed tail is shown dimmer.
  *  - If the backend is unreachable, this plugin stops intercepting and the stock mic works as usual.
  *  - Optional (macOS, off by default): lower other audio while dictating, to a % of the current volume. Same computer:
  *    the plugin's /duck routes; gateway elsewhere: a 127.0.0.1 helper set up from Settings (see createDucker).
@@ -172,6 +174,75 @@ export function previewWords(prev, text) {
   const keys = p.keys.slice(0, i)
   for (let k = i; k < words.length; k++) keys.push(next++)
   return { words, keys, next, fresh: i }
+}
+// ── live corrections (tests/livefix.mjs) ──
+// With transcribe-while-recording on, the gateway sends `confirmed`: the final engine's text for the stretches it has
+// decoded so far, always from the start of the take. The fast preview's `partial` also covers the whole take, so the
+// preview words that the confirmed text replaces are found by aligning the two (edit distance over normalised words,
+// anchored at the start, the preview's end free); the preview words after that point are the unconfirmed tail.
+const normWord = w => String(w).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')
+const splitWords = s => String(s || '').split(/\s+/).filter(Boolean)
+export function liveSplit(confirmed, partial) {
+  const c = splitWords(confirmed)
+  const p = splitWords(partial)
+  if (!c.length) return { confirmed: [], tail: p }
+  const cn = c.map(normWord)
+  const pn = p.map(normWord)
+  // row[j] = edit distance between all of c (so far) and p[0..j); keep the last row
+  let row = Array.from({ length: p.length + 1 }, (_, j) => j)
+  for (let i = 1; i <= c.length; i++) {
+    const nx = new Array(p.length + 1)
+    nx[0] = i
+    for (let j = 1; j <= p.length; j++) {
+      nx[j] = Math.min(row[j] + 1, nx[j - 1] + 1, row[j - 1] + (cn[i - 1] === pn[j - 1] ? 0 : 1))
+    }
+    row = nx
+  }
+  let best = 0
+  for (let j = 1; j <= p.length; j++) if (row[j] <= row[best]) best = j // ties: the later cut (fewer duplicated words)
+  return { confirmed: c, tail: p.slice(best) }
+}
+// The text the row shows (and the fallback when the final pass never comes): confirmed text + the preview's tail.
+export function liveText(confirmed, partial) {
+  const s = liveSplit(confirmed, partial)
+  return s.confirmed.concat(s.tail).join(' ')
+}
+// Stable keys over the shown words when words can change anywhere (a correction lands in the middle, the tail keeps
+// going): words in the longest common subsequence with the last render keep their key (no fade replay); every other
+// word gets a new key, so only corrected and new words fade in. prev: { words, keys, next } or null.
+// Returns { words, keys, next, fresh: [indices of new words] }.
+export function correctedWords(prev, words) {
+  const p = prev || { words: [], keys: [], next: 0 }
+  const a = p.words
+  const n = a.length
+  const m = words.length
+  let s = 0
+  while (s < n && s < m && a[s] === words[s]) s++
+  let e = 0
+  while (e < n - s && e < m - s && a[n - 1 - e] === words[m - 1 - e]) e++
+  const keys = new Array(m)
+  for (let i = 0; i < s; i++) keys[i] = p.keys[i]
+  for (let i = 0; i < e; i++) keys[m - 1 - i] = p.keys[n - 1 - i]
+  // LCS over the changed middle only (usually a few words)
+  const A = a.slice(s, n - e)
+  const B = words.slice(s, m - e)
+  const L = Array.from({ length: A.length + 1 }, () => new Array(B.length + 1).fill(0))
+  for (let i = A.length - 1; i >= 0; i--)
+    for (let j = B.length - 1; j >= 0; j--) L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1])
+  let next = p.next
+  const fresh = []
+  let i = 0
+  for (let j = 0; j < B.length; j++) {
+    while (i < A.length && A[i] !== B[j] && L[i + 1][j] >= L[i][j + 1]) i++
+    if (i < A.length && A[i] === B[j]) {
+      keys[s + j] = p.keys[s + i]
+      i++
+    } else {
+      keys[s + j] = next++
+      fresh.push(s + j)
+    }
+  }
+  return { words, keys, next, fresh }
 }
 // The span a single insert added: text offsets [start, end) in `after`, trimmed of surrounding whitespace, or
 // null when nothing visible was added. `at` = { start, length } when the caller knows exactly what it typed where
@@ -645,7 +716,9 @@ export default {
          Live words: each NEW word arrives in the accent, slightly blurred and transparent, and settles into the row's
          own text colour (no 'to' keyframe = it ends on the normal colour). Words already shown keep their element,
          so they never replay. */
-      .lw-w{animation:lw-word-in .3s cubic-bezier(.2,.7,.2,1) backwards}
+      .lw-w{animation:lw-word-in .3s cubic-bezier(.2,.7,.2,1) backwards;transition:opacity .35s ease-out}
+      /* live corrections: the fast preview's words the accurate engine has not confirmed yet are dimmer */
+      .lw-tail{opacity:.6}
       @keyframes lw-word-in{from{color:var(--ui-accent,var(--color-primary));opacity:0;filter:blur(1.5px)}
         45%{color:var(--ui-accent,var(--color-primary));opacity:1;filter:blur(0)}}
       /* dictation rows slide in/out; a finished row fades while its text lands in the composer */
@@ -659,8 +732,8 @@ export default {
         const f = 1 - k / LAND_STEPS
         return `::highlight(lw-land-${k}){color:color-mix(in srgb,var(--ui-accent,var(--color-primary)) ${Math.round(85 * f)}%,currentColor);background-color:color-mix(in srgb,var(--ui-accent,var(--color-primary)) ${Math.round(16 * f)}%,transparent)}`
       }).join('\n      ')}
-      html[data-lw-anim="off"] .lw-w,html[data-lw-anim="off"] .lw-rw{animation:none}
-      @media (prefers-reduced-motion:reduce){.lw-w,.lw-rw{animation:none}}
+      html[data-lw-anim="off"] .lw-w,html[data-lw-anim="off"] .lw-rw{animation:none;transition:none}
+      @media (prefers-reduced-motion:reduce){.lw-w,.lw-rw{animation:none;transition:none}}
     `
     document.head.appendChild(style)
     const applyHideVoice = () => root.toggleAttribute('data-lw-hide-voice', !!P().hideVoiceModeButton)
@@ -1061,6 +1134,7 @@ export default {
         aborted: false, // set once by abort(); every pump/poll loop exits on it and ignores late results
         state: 'recording', // recording | processing | ready | inserting | inserted | failed | empty
         partial: '',
+        confirmed: '', // live corrections: final-engine text of the stretches decoded while recording
         text: '',
         tries: 0,
         failSince: 0
@@ -1177,6 +1251,8 @@ export default {
             if (t.aborted) return dropRemote(t)
             t.sent += bytes.byteLength
             if (r && typeof r.partial === 'string' && r.partial) t.partial = r.partial
+            if (r && typeof r.confirmed === 'string') t.confirmed = r.confirmed // live corrections ('' / absent = none)
+            else if (r) t.confirmed = ''
             backoff = 500
             t.failSince = 0
             notify()
@@ -1238,8 +1314,9 @@ export default {
 
     const giveUp = t => {
       if (t.aborted || t.state === 'inserted' || disposed) return
-      if (t.partial && t.partial.trim()) {
-        t.text = t.partial.trim()
+      const live = liveText(t.confirmed, t.partial)
+      if (live) {
+        t.text = live
         t.state = 'ready'
         toast('Gateway unreachable: inserted the live preview text for one dictation', 'warning')
       } else {
@@ -1286,7 +1363,7 @@ export default {
         drain()
         return
       }
-      const p = (t.partial || '').trim()
+      const p = liveText(t.confirmed, t.partial)
       let outcome
       if (p) {
         t.text = p
@@ -1385,6 +1462,7 @@ export default {
           fails = 0
           t.failSince = 0
           if (r?.partial) t.partial = r.partial
+          if (r?.state !== 'done') t.confirmed = typeof r?.confirmed === 'string' ? r.confirmed : '' // keep it while the bar finishes
           setEta(t, r?.eta_ms)
           if (r?.state === 'done') {
             await finishBar(t)
@@ -2326,18 +2404,35 @@ export default {
     }
     // live words as spans with stable keys (see previewWords): only words that are new since the last partial mount,
     // so only they play the fade-in; a batch of new words ripples in left to right (35 ms apart, capped)
+    // Live corrections (transcribe while recording): t.confirmed (final engine, normal colour) + the preview's
+    // unconfirmed tail (dimmer, .lw-tail). Words the correction changed get new keys and fade in like new words; a
+    // tail word that the final engine agrees with keeps its element and just brightens.
     const previewSpans = t => {
-      if (t.pvText !== t.partial) {
-        const pv = previewWords(t.pv, t.partial)
+      const conf = t.confirmed || ''
+      if (t.pvText !== t.partial || t.pvConf !== conf) {
+        let pv
+        let nc = 0
+        let fresh
+        if (conf) {
+          const sp = liveSplit(conf, t.partial)
+          nc = sp.confirmed.length
+          pv = correctedWords(t.pv, sp.confirmed.concat(sp.tail))
+          fresh = new Set(pv.fresh)
+        } else {
+          pv = previewWords(t.pv, t.partial)
+          fresh = new Set(pv.keys.map((_, i) => i).filter(i => i >= pv.fresh))
+        }
         const delays = new Map()
-        pv.keys.forEach((k, i) => delays.set(k, i < pv.fresh ? (t.pv?.delays.get(k) ?? 0) : Math.min(200, (i - pv.fresh) * 35)))
-        t.pv = { ...pv, delays }
+        let r = 0
+        pv.keys.forEach((k, i) => delays.set(k, fresh.has(i) ? Math.min(200, r++ * 35) : (t.pv?.delays?.get(k) ?? 0)))
+        t.pv = { words: pv.words, keys: pv.keys, next: pv.next, delays, nc }
         t.pvText = t.partial
+        t.pvConf = conf
       }
-      const { words, keys, delays } = t.pv
+      const { words, keys, delays, nc } = t.pv
       return words.map((w, i) =>
         jsx('span', {
-          className: 'lw-w',
+          className: conf && i >= nc ? 'lw-w lw-tail' : 'lw-w',
           style: delays.get(keys[i]) ? { animationDelay: `${delays.get(keys[i])}ms` } : undefined,
           children: i < words.length - 1 ? w + ' ' : w
         }, keys[i])
@@ -2398,7 +2493,7 @@ export default {
                   jsx('span', {
                     key: 'x',
                     className: (rec ? 'font-medium text-foreground/85' : 'text-foreground/60') + ' lw-txt mt-0.5 min-w-0 flex-1 whitespace-normal break-words',
-                    children: preview && t.partial ? previewSpans(t) : rec ? 'Dictating' : ''
+                    children: preview && (t.partial || t.confirmed) ? previewSpans(t) : rec ? 'Dictating' : ''
                   }),
                   jsx('span', {
                     key: 'm',
