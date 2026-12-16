@@ -186,6 +186,29 @@ const verLess = (a, b) => {
   }
   return false
 }
+// What the "Audio control on this computer" row says and offers, from createDucker().resolve()'s answer.
+// `seen` = a helper has answered with the right key on this computer before (so silence means "not responding").
+// attn: needs the user (accent button + a one-line hint under it).
+const DUCK_HINT = act => `Click ${{ setup: 'Set up', update: 'Update', repair: 'Repair' }[act]}, press Enter in the chat that opens, then approve`
+export function duckStateFor(info, seen) {
+  const h = info && info.helper
+  if (h && h.token_ok === true) {
+    if (verLess(h.version, HELPER_VERSION))
+      return { text: `Update available (v${h.version} → v${HELPER_VERSION})`, action: 'update', attn: true, hint: DUCK_HINT('update') }
+    return { ok: true, text: `Connected (v${h.version})`, action: 'remove' }
+  }
+  if (info && info.mode === 'gateway') return { ok: true, text: 'Works on this computer', action: null }
+  if (info && info.local)
+    return { text: 'Restart Hermes to finish updating Better Voice, then reopen this page.', action: null }
+  if (h && h.token_ok === false)
+    return { text: "Helper installed, but its key doesn't match", action: 'repair', attn: true, hint: DUCK_HINT('repair') }
+  if (seen) return { text: 'Helper not responding', action: 'repair', attn: true, hint: DUCK_HINT('repair') }
+  return { text: 'Needs a small helper on this computer', action: 'setup', attn: true, hint: DUCK_HINT('setup') }
+}
+// After the user flips "Lower other audio" ON: open the setup chat only when the helper is simply missing on a split
+// setup (never on the same computer, never when a helper is connected or merely needs update/repair).
+export const autoSetupWanted = (info, seen) => duckStateFor(info, seen).action === 'setup'
+
 // deps: { helper(path, {method, body}) -> {status, json}, gateway(path, {method, body}) -> json,
 //         isLocalGateway() -> bool, enabled() -> bool, level() -> 0-50, startDelayMs() -> ms,
 //         setTimeout, clearTimeout, setInterval, clearInterval, now() }
@@ -2290,20 +2313,24 @@ export default {
       }
       return !!value
     }
-    // what the status row says and offers, from resolve()'s answer
-    const duckState = info => {
-      const h = info && info.helper
-      if (h && h.token_ok === true) {
-        if (verLess(h.version, HELPER_VERSION))
-          return { text: `Update available (v${h.version} → v${HELPER_VERSION})`, action: 'update' }
-        return { ok: true, text: `Connected (v${h.version})`, action: 'remove' }
+    const duckState = info => duckStateFor(info, storageFlag('duckHelperSeen'))
+    // The user just flipped "Lower other audio" ON: check now and, if the helper is missing on a split setup, open
+    // the setup chat once. A newer flip (on or off) supersedes a check still in flight. Never runs on page load.
+    let duckFlip = 0
+    const onDuckToggle = async on => {
+      const mine = ++duckFlip
+      update({ duckOthers: on })
+      if (!on) return
+      let info
+      try {
+        info = await duck.resolve(true)
+      } catch {
+        return
       }
-      if (info && info.mode === 'gateway') return { ok: true, text: 'Works on this computer', action: null }
-      if (info && info.local)
-        return { text: 'Restart Hermes to finish updating Better Voice, then reopen this page.', action: null }
-      if (h && h.token_ok === false) return { text: "Helper installed, but its key doesn't match", action: 'repair' }
-      if (storageFlag('duckHelperSeen')) return { text: 'Helper not responding', action: 'repair' }
-      return { text: 'Needs a small helper on this computer', action: 'setup' }
+      if (mine !== duckFlip || !P().duckOthers) return
+      if (info.helper && info.helper.token_ok === true) storageFlag('duckHelperSeen', true)
+      if (autoSetupWanted(info, storageFlag('duckHelperSeen'))) await openSetupChat('setup')
+      // if the chat can't open, the row below still shows the accent Set up button and the hint
     }
     const DUCK_BUTTON = { setup: 'Set up', update: 'Update', repair: 'Repair', remove: 'Remove' }
     function DuckStatus() {
@@ -2335,18 +2362,30 @@ export default {
             key: 'r',
             className: 'flex items-center gap-1.5',
             children: [
-              jsx('span', {
-                key: 's',
-                role: 'status',
-                className: st.ok ? 'text-xs lw-acc' : 'text-xs text-muted-foreground',
-                children: st.ok ? `✓ ${st.text}` : st.text
-              }),
+              st.attn
+                ? jsxs('span', {
+                    key: 's',
+                    role: 'status',
+                    className: 'flex items-center gap-1.5 text-xs font-medium text-foreground',
+                    children: [
+                      jsx('span', { key: 'd', 'aria-hidden': 'true', className: 'lw-acc-bg inline-block size-2 shrink-0 rounded-full' }),
+                      st.text
+                    ]
+                  })
+                : jsx('span', {
+                    key: 's',
+                    role: 'status',
+                    className: st.ok ? 'text-xs lw-acc' : 'text-xs text-muted-foreground',
+                    children: st.ok ? `✓ ${st.text}` : st.text
+                  }),
               act
                 ? jsx(Button, {
                     key: 'a',
                     type: 'button',
                     size: 'sm',
                     variant: act === 'remove' ? 'ghost' : 'outline',
+                    // accent-filled when it needs the user (setup/update/repair); our unlayered CSS beats the variant's
+                    className: st.attn ? 'lw-acc-bg border-transparent text-white hover:opacity-90' : undefined,
                     onClick: async () => {
                       setNote('')
                       if (act === 'remove') storageFlag('duckHelperSeen', false)
@@ -2380,6 +2419,7 @@ export default {
                 : null
             ]
           }),
+          st.hint && !note ? jsx('span', { key: 'h', className: 'text-right text-xs text-muted-foreground', children: st.hint }) : null,
           note ? jsx('span', { key: 'n', className: 'max-w-80 text-right text-xs text-muted-foreground', children: note }) : null
         ]
       })
@@ -2443,7 +2483,7 @@ export default {
               description:
                 'Turns other sound on this Mac (YouTube, Spotify, Music…) down while you hold to talk, and back up when you let go.',
               checked: p.duckOthers,
-              onChange: on => update({ duckOthers: on })
+              onChange: on => onDuckToggle(on)
             }),
             p.duckOthers
               ? Nested('duckKids', [
@@ -2457,8 +2497,9 @@ export default {
                     key: 'duckStatus',
                     title: 'Audio control on this computer',
                     description:
-                      'When Hermes runs on another computer, this one needs a small helper to change its volume. Set up asks ' +
-                      'Hermes to install it here (you approve the command); Copy command lets you paste it into Terminal instead.',
+                      'When Hermes runs on another computer, this one needs a small helper to change its volume. Turning the ' +
+                      'setting on opens the setup chat if it is missing; Set up opens it again. You approve the one command; ' +
+                      'Copy command lets you paste it into Terminal instead.',
                     action: jsx(DuckStatus, {})
                   })
                 ])
