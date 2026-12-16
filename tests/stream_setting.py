@@ -30,6 +30,7 @@ spec = importlib.util.spec_from_file_location('_better_voice_engine', P / 'engin
 m = importlib.util.module_from_spec(spec); sys.modules['_better_voice_engine'] = m; spec.loader.exec_module(m)
 RT = Path(tempfile.mkdtemp(prefix='bv-stream-setting-'))
 m._rt = lambda: RT
+m._ert = lambda: RT  # the engine install too (else a profile without one uses the root's: the live install)
 m.Engine._reload_spool = lambda self: None
 m._MACHINE = {'os': 'darwin', 'arch': 'arm64', 'macos': 27, 'ram_gb': 32.0}
 m._fw_available = lambda: True
@@ -58,7 +59,8 @@ app = FastAPI(); app.include_router(api.router, prefix='/api/plugins/better-voic
 c = TestClient(app); B = '/api/plugins/better-voice/engines'
 eng = m.Engine.__new__(m.Engine)  # only create() is exercised: give it what create() touches
 import threading
-eng.lock, eng.takes, eng.turbo = threading.Lock(), {}, types.SimpleNamespace(prewarm=lambda: None)
+eng.lock, eng.takes, eng.turbo = threading.Lock(), {}, types.SimpleNamespace(prewarm=lambda: None, touch=lambda: None)
+eng.pool = types.SimpleNamespace(acquire=lambda take: None)  # take start loads the preview: none here
 
 
 def take_stream():

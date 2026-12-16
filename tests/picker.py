@@ -27,6 +27,7 @@ spec = importlib.util.spec_from_file_location('_better_voice_engine', P / 'engin
 m = importlib.util.module_from_spec(spec); sys.modules['_better_voice_engine'] = m; spec.loader.exec_module(m)
 RT = Path(tempfile.mkdtemp(prefix='bv-picker-'))
 m._rt = lambda: RT
+m._ert = lambda: RT  # the engine install too (else a profile without one uses the root's: the live install)
 m.Engine._reload_spool = lambda self: None
 m._MACHINE = {'os': 'darwin', 'arch': 'arm64', 'macos': 27, 'ram_gb': 32.0}
 m._fw_available = lambda: True

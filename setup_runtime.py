@@ -43,13 +43,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 HOME = Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes')
-RT = HOME / 'better-voice'
-if not RT.exists() and (HOME / 'live-whisper').exists():
-    RT = HOME / 'live-whisper'  # pre-rename install keeps working
-
 _spec = importlib.util.spec_from_file_location('_better_voice_backends', HERE / 'backends.py')
 bk = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(bk)
+RT = bk.runtime_dir(HOME)  # better-voice/, or a pre-rename live-whisper/ install (an empty better-voice/run/ does not count)
 
 HUB_PIN = 'huggingface_hub>=0.24,<2'
 MIN_PY = (3, 10)

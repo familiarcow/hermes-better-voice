@@ -1,4 +1,4 @@
-"""Idle unload of the subprocess final worker (low-RAM Macs) and its reload by the record-start prewarm.
+"""Idle unload of the subprocess final worker (Settings > Engines > Unload when idle) and its reload by the record-start prewarm.
 
 Usage: hermes-venv-python -I idle.py <16k mono wav>   (needs a subprocess final engine, e.g. mlx-whisper, installed;
 the timing model and spool go to a temp dir)
@@ -40,20 +40,18 @@ def check(name, cond, extra=''):
     print('PASS' if cond else 'FAIL', name, extra)
 
 
-# ---- 1. the default: 10 min on Macs with <= 16 GB, never on bigger ones; config wins ----
-import platform
-real_sys, real_ram = platform.system, m._ram_gb
+# ---- 1. the rule: config idle_unload_minutes wins; else Settings (backends.json profile); else 10 min (any RAM) ----
+real_saved = m._idle_saved
 CFG['idle_unload_minutes'] = None
-for ram, osn, want in ((8, 'Darwin', 600), (16, 'Darwin', 600), (24, 'Darwin', 0), (32, 'Darwin', 0), (0, 'Darwin', 0), (8, 'Linux', 0)):
-    m._ram_gb = lambda r=ram: r
-    platform.system = lambda o=osn: o
-    check(f'default on {osn} {ram} GB -> {want} s', m._idle_unload_s() == want, str(m._idle_unload_s()))
-m._ram_gb = lambda: 32
-platform.system = lambda: 'Darwin'
-for v, want in ((3, 180), ('2.5', 150), (0, 0), (-1, 0), ('auto', 0), (True, 0)):
+check('default (nothing saved, no config) -> 600 s on any machine', m._idle_unload_s() == 600, str(m._idle_unload_s()))
+for saved, want in ((5, 300), (10, 600), (30, 1800), (0, 0)):
+    m._idle_saved = lambda v=saved: v
+    check(f'Settings {saved} min -> {want} s', m._idle_unload_s() == want, str(m._idle_unload_s()))
+m._idle_saved = lambda: 30
+for v, want in ((3, 180), ('2.5', 150), (0, 0), (-1, 1800), ('auto', 1800), (True, 1800)):
     CFG['idle_unload_minutes'] = v
-    check(f'config idle_unload_minutes={v!r} on 32 GB -> {want} s', m._idle_unload_s() == want, str(m._idle_unload_s()))
-m._ram_gb, platform.system = real_ram, real_sys
+    check(f'config idle_unload_minutes={v!r} over Settings 30 -> {want} s', m._idle_unload_s() == want, str(m._idle_unload_s()))
+m._idle_saved = real_saved
 
 # ---- 2. real worker: stopped when idle, never while busy/recording, reloaded by the next record start ----
 chain = m._final_chain()
