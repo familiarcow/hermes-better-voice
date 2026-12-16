@@ -9,7 +9,8 @@
  *    host.composer.submit (text only; attachments stay in the composer).
  *  - Hold-to-talk trigger (default SPACE): Space = empty composer 250 ms / with text 350 ms (adjustable); another key
  *    (right ⌥/⌘/⌃, F-keys…) or a mouse button (middle/back/forward) = hold for the hold delay, release to stop. The
- *    trigger only fires in a composer (keys: the focused editor; mouse: over the input box).
+ *    trigger only fires in a composer (keys: the focused editor; mouse: over the input box). An optional second
+ *    trigger works the same way; a take ends on the release of the trigger that started it.
  *    Hold the mic button = push-to-talk; tap mic = toggle.
  *  - ONE plugin recorder for every take: you can start a new take while earlier ones are still transcribing.
  *  - Streams 16 kHz audio to the gateway's better-voice backend (/api/plugins/better-voice): live words while you
@@ -53,6 +54,7 @@ const DEFAULTS = {
   insertStyle: 'inline', // 'inline' | 'block'
   livePreview: true,
   trigger: { kind: 'key', code: 'Space' }, // or { kind: 'mouse', button: MouseEvent.button }
+  trigger2: null, // optional second trigger, same shape; never equal to `trigger`
   sendAttachments: true, // click the composer's own Send button so attachments go too
   duckOthers: false, // macOS: lower other audio while dictating
   duckLevelPct: 25 // 0-50 in steps of 5: % OF THE CURRENT volume (relative, never louder)
@@ -76,10 +78,17 @@ const validKeyCode = c => typeof c === 'string' && (OTHER_CODES.includes(c) || M
 // 0 = primary (clicks), 2 = secondary (context menu): never triggers
 const validButton = b => Number.isInteger(b) && b >= 1 && b <= 15 && b !== 2
 const SPACE_TRIGGER = { kind: 'key', code: 'Space' }
-const sanitizeTrigger = t => {
+// a valid trigger, normalized, or null
+const parseTrigger = t => {
   if (t && t.kind === 'mouse' && validButton(Number(t.button))) return { kind: 'mouse', button: Number(t.button) }
   if (t && t.kind === 'key' && validKeyCode(t.code)) return { kind: 'key', code: t.code }
-  return { ...SPACE_TRIGGER }
+  return null
+}
+const sanitizeTrigger = t => parseTrigger(t) || { ...SPACE_TRIGGER }
+// optional second trigger: same rules, null when unset/invalid or when it duplicates the first
+const sanitizeTrigger2 = (t, first) => {
+  const t2 = parseTrigger(t)
+  return t2 && !sameTrigger(t2, first) ? t2 : null
 }
 const IS_MAC = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent || '')
 const KEY_NAMES = {
@@ -96,6 +105,8 @@ const BUTTON_NAMES = { 1: 'Middle mouse button', 3: 'Back mouse button', 4: 'For
 const triggerLabel = t =>
   t.kind === 'mouse' ? BUTTON_NAMES[t.button] || `Mouse button ${t.button}` : KEY_NAMES[t.code] || t.code
 const sameTrigger = (a, b) => a.kind === b.kind && a.code === b.code && a.button === b.button
+const sameOptTrigger = (a, b) => (a && b ? sameTrigger(a, b) : !a && !b)
+const triggersOf = p => (p.trigger2 ? [p.trigger, p.trigger2] : [p.trigger])
 // the event's own modifier flag is set while a modifier trigger is down; any OTHER modifier = a shortcut, not a hold
 const otherMods = (e, code) => {
   const own = MOD_CODES.includes(code) ? code.replace(/(Left|Right)$/, '') : ''
@@ -103,11 +114,27 @@ const otherMods = (e, code) => {
     (e.ctrlKey && own !== 'Control') || (e.altKey && own !== 'Alt') || (e.metaKey && own !== 'Meta') || e.shiftKey
   )
 }
+// Settings → Hold delay description; names both triggers when a second one is set
+const holdDelayDescription = p => {
+  const trigs = triggersOf(p)
+  const space = trigs.some(t => sameTrigger(t, SPACE_TRIGGER))
+  if (trigs.length === 1)
+    return space
+      ? 'How long to hold Space or the mic before recording starts (+100 ms when the composer has text).'
+      : `How long to hold ${triggerLabel(p.trigger)} or the mic before recording starts.`
+  const names = trigs.map(triggerLabel).join(', ')
+  return `How long to hold ${names} or the mic before recording starts${space ? ' (Space: +100 ms when the composer has text)' : ''}.`
+}
+// which configured trigger (if any) this key event / mouse button is
+const keyTriggerFor = (p, e) =>
+  triggersOf(p).find(t => t.kind === 'key' && t.code === e.code && !otherMods(e, t.code)) || null
+const mouseTriggerFor = (p, button) => triggersOf(p).find(t => t.kind === 'mouse' && t.button === button) || null
 
 const sanitize = raw => {
   const r = raw && typeof raw === 'object' ? raw : {}
   const bool = (k, d) => (typeof r[k] === 'boolean' ? r[k] : d)
   const delay = Number(r.autoSendDelaySec)
+  const trigger = sanitizeTrigger(r.trigger)
   return {
     hideVoiceModeButton: bool('hideVoiceModeButton', DEFAULTS.hideVoiceModeButton),
     autoSend: bool('autoSend', DEFAULTS.autoSend),
@@ -117,7 +144,8 @@ const sanitize = raw => {
     beepSound: Object.prototype.hasOwnProperty.call(BEEP_SOUNDS, r.beepSound) ? r.beepSound : DEFAULTS.beepSound,
     insertStyle: r.insertStyle === 'block' ? 'block' : 'inline',
     livePreview: bool('livePreview', DEFAULTS.livePreview),
-    trigger: sanitizeTrigger(r.trigger),
+    trigger,
+    trigger2: sanitizeTrigger2(r.trigger2, trigger),
     sendAttachments: bool('sendAttachments', DEFAULTS.sendAttachments),
     duckOthers: bool('duckOthers', DEFAULTS.duckOthers),
     duckLevelPct: DUCK_LEVELS.includes(Number(r.duckLevelPct)) ? Number(r.duckLevelPct) : DEFAULTS.duckLevelPct
@@ -1788,8 +1816,14 @@ export default {
         disarmHold() // any other key first = typing / a shortcut, not a hold
         return
       }
-      const trig = P().trigger
-      const code = hold && hold.kind === 'key' ? hold.code : trig.kind === 'key' ? trig.code : null
+      // either trigger can start a hold; while one is held, only that same key/button matters: the other trigger
+      // does nothing (no second take, no stop, no typed space / F-key action)
+      const trig = keyTriggerFor(P(), e)
+      if (hold && hold.started && trig && !(hold.kind === 'key' && hold.code === trig.code) && !e.isComposing) {
+        eat(e)
+        return
+      }
+      const code = hold && hold.kind === 'key' ? hold.code : trig?.code
       if (!code || e.code !== code || otherMods(e, code) || e.isComposing) return
       if (hold) {
         if (hold.kind === 'key') eat(e) // auto-repeat while held
@@ -1857,16 +1891,16 @@ export default {
     // mouseup + auxclick are eaten too (Linux middle-paste, link middle-click).
     const onMouseDown = e => {
       if (capturing) return
-      if (hold && hold.kind === 'mouse') {
-        if (e.button === hold.button) eat(e)
-        return
-      }
-      const trig = P().trigger
-      if (trig.kind !== 'mouse' || e.button !== trig.button || !S.healthy) return
+      if (hold && hold.kind === 'mouse' && e.button === hold.button) return eat(e)
+      if (!S.healthy || !mouseTriggerFor(P(), e.button)) return
       const box = composerFormOf(e.target)
       if (!box) return
       eat(e)
-      if (hold || S.recording) return
+      if (hold || S.recording) {
+        // the other trigger (or any trigger mid-take) does nothing; still no autoscroll/back/paste on its release
+        swallow = { button: e.button, until: Date.now() + 1000 }
+        return
+      }
       armHold({ kind: 'mouse', button: e.button }, targetOf(box), P().holdDelayMs)
     }
     const onMouseUp = e => {
@@ -2150,7 +2184,7 @@ export default {
       }
       applyHideVoice()
       // a not-yet-started hold of the old trigger is dropped; a started one still ends on its own key/button
-      if (!sameTrigger(prev.trigger, next.trigger)) disarmHold()
+      if (!sameTrigger(prev.trigger, next.trigger) || !sameOptTrigger(prev.trigger2, next.trigger2)) disarmHold()
       if (prev.duckOthers && !next.duckOthers) duck.stop() // turned off mid-take: put the volume back now
       if (prev.autoSend && !next.autoSend) cancelAllCountdowns()
       if (next.autoSendDelaySec < prev.autoSendDelaySec)
@@ -2168,8 +2202,13 @@ export default {
       /^(Shift|CapsLock)/.test(code)
         ? 'Shift and Caps Lock are used while typing; pick another key.'
         : 'That key types or edits text; pick a modifier (e.g. right ⌥/⌘), an F-key, or a mouse button.'
-    function TriggerPicker() {
+    // slot 'trigger' (required, resets to Space) or 'trigger2' (optional, Clear = none). Neither may equal the other.
+    const dupNote = (slot, trig) =>
+      `${triggerLabel(trig)} is already the ${slot === 'trigger2' ? 'hold-to-talk' : 'second'} trigger; pick another.`
+    function TriggerPicker({ slot = 'trigger' }) {
       const p = useValue(prefs)
+      const second = slot === 'trigger2'
+      const other = second ? p.trigger : p.trigger2
       const [listening, setListening] = useState(false)
       const [note, setNote] = useState('')
       useEffect(() => {
@@ -2178,8 +2217,11 @@ export default {
         disarmHold()
         const done = () => setListening(false)
         const take = trig => {
+          const cur = P()
+          const taken = second ? cur.trigger : cur.trigger2
+          if (taken && sameTrigger(trig, taken)) return setNote(dupNote(slot, trig)) // keep listening
           setNote('')
-          update({ trigger: trig })
+          update({ [slot]: trig })
           done()
         }
         const onKey = e => {
@@ -2218,7 +2260,8 @@ export default {
           })
         }
       }, [listening])
-      const isDefault = sameTrigger(p.trigger, SPACE_TRIGGER)
+      const current = p[slot]
+      const isDefault = second ? !current : sameTrigger(current, SPACE_TRIGGER)
       return jsxs('div', {
         className: 'flex flex-col items-end gap-1',
         children: [
@@ -2236,7 +2279,11 @@ export default {
                   setNote('')
                   setListening(v => !v)
                 },
-                children: listening ? 'Press a key or mouse button… (Esc cancels)' : triggerLabel(p.trigger)
+                children: listening
+                  ? 'Press a key or mouse button… (Esc cancels)'
+                  : current
+                    ? triggerLabel(current)
+                    : 'None'
               }),
               isDefault && !listening
                 ? null
@@ -2248,9 +2295,11 @@ export default {
                     onClick: () => {
                       setNote('')
                       if (listening) return setListening(false)
+                      if (second) return update({ trigger2: null })
+                      if (other && sameTrigger(other, SPACE_TRIGGER)) return setNote(dupNote(slot, SPACE_TRIGGER))
                       update({ trigger: { ...SPACE_TRIGGER } })
                     },
-                    children: listening ? 'Cancel' : 'Reset to Space'
+                    children: listening ? 'Cancel' : second ? 'Clear' : 'Reset to Space'
                   })
             ]
           }),
@@ -2508,7 +2557,6 @@ export default {
 
     function SettingsPage() {
       const p = useValue(prefs)
-      const spaceTrig = sameTrigger(p.trigger, SPACE_TRIGGER)
       return jsxs('div', {
         children: [
           Section('sRecord', 'Recording', [
@@ -2518,14 +2566,20 @@ export default {
             description:
               'Hold this in a composer to dictate; release to stop. Click, then press a key (right ⌥/⌘/⌃, F-keys) or a ' +
               'mouse button (middle, back, forward). Letters, digits, Enter, Tab, Backspace and Esc are not allowed.',
-            action: jsx(TriggerPicker, {})
+            action: jsx(TriggerPicker, { slot: 'trigger' })
+          }),
+          jsx(ListRow, {
+            key: 'trigger2',
+            title: 'Second trigger (optional)',
+            description:
+              'Another key or mouse button that also holds to talk, with the same rules. Each one stops on its own ' +
+              'release; pressing the other mid-take does nothing.',
+            action: jsx(TriggerPicker, { slot: 'trigger2' })
           }),
           jsx(ListRow, {
             key: 'hold',
             title: 'Hold delay',
-            description: spaceTrig
-              ? 'How long to hold Space or the mic before recording starts (+100 ms when the composer has text).'
-              : `How long to hold ${triggerLabel(p.trigger)} or the mic before recording starts.`,
+            description: holdDelayDescription(p),
             action: seg(p.holdDelayMs, HOLD_CHOICES, ' ms', n => update({ holdDelayMs: n }))
           })
           ]),
