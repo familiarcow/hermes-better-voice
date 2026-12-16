@@ -28,6 +28,19 @@ TOLERANCE = 2           # volume steps: read-back quantisation (Bluetooth) is no
 OSA = '/usr/bin/osascript'
 
 
+LIVE_STATE_S = 10       # a state file renewed this recently by a live process is that process's, not a crash
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def supported():
     return sys.platform == 'darwin' and os.path.exists(OSA)
 
@@ -121,6 +134,10 @@ class Ducker:
             except Exception:
                 self._clear_state()
                 return 'stale state file unreadable; removed'
+            pid, at = d.get('pid'), d.get('at')
+            if (isinstance(pid, int) and pid != os.getpid() and _alive(pid) and isinstance(at, (int, float))
+                    and time.time() - at < LIVE_STATE_S):
+                return ''  # another live gateway is mid-take and renewing; its own release/lease restores it
             orig, ducked = d.get('orig'), d.get('ducked', d.get('target'))
             msg = ''
             if isinstance(orig, int) and 0 <= orig <= 100:
@@ -140,6 +157,11 @@ class Ducker:
                 self.held['until'] = now + lease_ms / 1000
                 if owner:
                     self.held['owner'] = owner
+                try:  # keep the state file's timestamp fresh: it marks this hold as live for other processes
+                    self._write_state({'orig': self.held['orig'], 'ducked': self.held['ducked'], 'pid': os.getpid(),
+                                       'at': time.time()})
+                except OSError:
+                    pass
                 return {'ok': True, 'holding': True, 'renewed': True}
             cur, muted = self.get()
             if muted:

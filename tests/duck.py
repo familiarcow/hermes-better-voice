@@ -108,6 +108,26 @@ d3._write_state({'orig': 72, 'target': 11, 'ducked': 11}); vol.v = 30
 msg = d3.recover()
 check('crash restore respects a manual change made while dead', vol.v == 30, msg)
 
+# another live process's fresh state file is not a crash: left for that process
+vol = FakeVol(11); sp = tmp / 'live.json'
+d4 = duck.Ducker(get=vol.get, set_=vol.set, state_path=sp)
+import subprocess as _sp
+other = _sp.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+try:
+    d4._write_state({'orig': 70, 'ducked': 11, 'pid': other.pid, 'at': time.time()})
+    msg = d4.recover()
+    check('live hold of another process is left alone', vol.v == 11 and sp.exists() and msg == '')
+    d4._write_state({'orig': 70, 'ducked': 11, 'pid': other.pid, 'at': time.time() - 60})
+    msg = d4.recover()
+    check('same pid but not renewed for 60 s -> treated as a crash, restored', vol.v == 70 and not sp.exists(), msg)
+finally:
+    other.kill()
+vol.v = 11; d4._write_state({'orig': 70, 'ducked': 11, 'pid': other.pid, 'at': time.time()}); other.wait()
+msg = d4.recover()
+check('fresh state file of a dead process -> restored', vol.v == 70, msg)
+d, v, clk = mk(v=80); d.hold(15, 3000); t0 = json.loads(d.state_path.read_text())['at']; time.sleep(0.05); d.hold(15, 3000)
+check('renewal refreshes the state file timestamp', json.loads(d.state_path.read_text())['at'] > t0); d.release()
+
 # set failure: never leaves it lowered
 class Boom(FakeVol):
     def set(self, v):
