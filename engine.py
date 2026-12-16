@@ -57,6 +57,8 @@ EST_LOAD_DEFAULT_S = 3.0              # first-guess cold model load
 EST_HIST = 24                         # warm decodes kept for the timing fit
 EST_RECENT = 50                       # predicted-vs-actual rows kept in eta.json
 WEDGED_SLOT_TIMEOUT_S = 2             # slot wait while an earlier decode is wedged (fail fast to 'busy')
+IDLE_UNLOAD_LOW_RAM_MIN = 10          # low-RAM Macs: stop an idle subprocess final worker after this many minutes
+IDLE_UNLOAD_RAM_GB = 16               # "low RAM" = this much or less
 FINAL_START_TIMEOUT_S = 120.0         # subprocess final worker: import + model load + warm-up decode (first-ever Metal compile ~3 s)
 
 
@@ -378,6 +380,36 @@ def _cfg_bool(s, key, default):
 def _streaming_enabled():
     """stt.better_voice.transcribe_while_recording (default STREAM_DEFAULT)."""
     return _cfg_bool(_bv_cfg(), 'transcribe_while_recording', STREAM_DEFAULT)
+
+
+_RAM_GB = None
+
+
+def _ram_gb():
+    global _RAM_GB
+    if _RAM_GB is None:
+        try:
+            _RAM_GB = _backends()._ram_bytes() / 2 ** 30
+        except Exception:
+            _RAM_GB = 0.0
+    return _RAM_GB
+
+
+def _idle_unload_s():
+    """Seconds after which an idle subprocess final worker is stopped; 0 = never. stt.better_voice.idle_unload_minutes
+    (a number; 0 = never) wins; unset/auto = IDLE_UNLOAD_LOW_RAM_MIN on Macs with <= 16 GB, never on bigger ones
+    (or when the RAM size is unknown)."""
+    v = _bv_cfg().get('idle_unload_minutes')
+    if isinstance(v, str):
+        try:
+            v = float(v)
+        except ValueError:
+            v = None
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+        return float(v) * 60
+    ram = _ram_gb()
+    import platform
+    return IDLE_UNLOAD_LOW_RAM_MIN * 60.0 if (platform.system() == 'Darwin' and 0 < ram <= IDLE_UNLOAD_RAM_GB) else 0.0
 
 
 def _stt_section():
@@ -1004,7 +1036,10 @@ class SubprocessFinal(FinalBackend):
             return self._spawn(model)
 
     def prewarm(self, model):
-        if self.prewarming or self.is_warm(model):
+        if self.is_warm(model):
+            self.last_used = time.monotonic()   # a take is starting: not idle
+            return
+        if self.prewarming:
             return
         self.prewarming = True
 
@@ -1029,6 +1064,16 @@ class SubprocessFinal(FinalBackend):
         os.close(fd)
         _write_wav(tmp, (np.clip(audio, -1.0, 1.0) * 32767).astype('<i2').tobytes())
         return tmp, tmp
+
+    def idle_unload(self, idle_s):
+        """Stop the worker if it has been idle for idle_s seconds (low-RAM Macs). The next take's prewarm reloads it."""
+        with self.lock:
+            if self.busy or self.prewarming or not self.alive() or time.monotonic() - self.last_used < idle_s:
+                return False
+            _log.info('%s worker idle for %.0f min; stopping it to free memory (reloads when you next record)',
+                      self.name, (time.monotonic() - self.last_used) / 60)
+            self._kill_locked()
+            return True
 
     def run(self, take, path, model, cap, job=None):
         with self.lock:
@@ -1167,6 +1212,20 @@ class Turbo:
                 self.backend(chain[0][0]).prewarm(chain[0][1])
         except Exception:
             pass
+
+    def idle_unload(self, busy=False):
+        """Sweeper tick: stop subprocess final workers idle longer than _idle_unload_s() (never while a take is
+        recording or queued: that take's prewarm already counted on the worker)."""
+        try:
+            idle_s = _idle_unload_s()
+        except Exception:
+            return
+        if idle_s <= 0 or busy or not self.q.empty() or self.cur_seg is not None:
+            return
+        with self.lock:
+            bs = [b for b in self.backends.values() if isinstance(b, SubprocessFinal)]
+        for b in bs:
+            b.idle_unload(idle_s)
 
     def shutdown(self):
         with self.lock:
@@ -1785,6 +1844,7 @@ class Engine:
                     elif t.state in ('done', 'error', 'cancelled') and now - t.created > RESULT_TTL_S:
                         self.forget(t.id)
                 self.pool.reap(idle_keep=1)
+                self.turbo.idle_unload(busy=any(t.state in ('recording', 'queued', 'finalizing') for t in ts))
             except Exception:
                 pass
 

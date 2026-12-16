@@ -126,6 +126,7 @@ Config keys (all under `stt.better_voice`, all optional):
 | `final_backend` | `auto` (default) \| `mlx-whisper` \| `faster-whisper` |
 | `final_model` | engine model from the table, or `auto`. With `final_backend auto`, a `faster-whisper`-only model (`small.en`, `base.en`) selects `faster-whisper`. |
 | `transcribe_while_recording` | `false` (default) \| `true`. See below. |
+| `idle_unload_minutes` | Stop the final engine's worker process after this many idle minutes (frees its ~1.5–2 GB); it reloads when you next start recording. Default: `10` on Macs with 16 GB or less, never on bigger machines. `0` = never. |
 
 `auto` uses the profile setup recorded in `backends.json`; without one (an install from before engines were
 selectable) it is Moonshine + `faster-whisper`, exactly as before. An engine that is selected but not installed is
@@ -148,7 +149,8 @@ Tips:
   config), records it in `backends.json`, and the engine passes it to every final engine, also if the config key is
   later removed. For a language other than English setup picks no live preview, because every preview engine is
   English-only (an explicit `preview_backend` is still honoured).
-- Low on memory? Use `final_model large-v3-turbo-q4` (Apple Silicon, after `setup_runtime.py --add final=mlx-whisper:large-v3-turbo-q4`) or `preview_backend none`.
+- Low on memory? The `mlx-whisper` worker is stopped after 10 idle minutes on Macs with 16 GB or less
+  (`idle_unload_minutes`); the next recording reloads it while you talk (about 1 s). Also: `final_model large-v3-turbo-q4` (Apple Silicon, after `setup_runtime.py --add final=mlx-whisper:large-v3-turbo-q4`) or `preview_backend none`.
 - Bias the final pass toward names, acronyms, and project jargon: `hermes config set stt.prompt "Your Company, Colleague Name, ProductName"`.
 
 ---
@@ -248,6 +250,7 @@ python tests/smoke.py --preview moonshine your.wav
 python tests/engines.py your.wav                        # routing, fallback, timeout kill/respawn, ETA per engine
 python tests/stream.py your.wav                         # transcribe while recording: cuts, tail-only release, fallbacks
 python tests/language.py                                # stt.language: setup reads/records it, every engine gets it
+python tests/idle.py your.wav                           # idle unload of the final worker + reload on record start
 python tests/hardening.py your.wav
 ```
 
