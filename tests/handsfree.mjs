@@ -185,11 +185,11 @@ has('final: phrase stripped; preview-only detection still acts but keeps the tex
 has('"scratch that" alone removes the previous take, never edited text', /if \(!body\.endsWith\(last\.text\)\) return/)
 has('a command ends the take after a short silence', /if \(t\.hfCmd && sil >= HF\.cmdAfterMs\) return hfEndTake\(t\)/)
 
-// ── decision 2: pause before auto-send (2 s default, adjustable); talking again appends to the same message ──
-eq('pause default 2 s', sanitize({}).hfSendAfterSec, 2)
-for (const n of [1, 2, 3, 5, 8, 0]) eq(`pause ${n || 'never'} kept`, sanitize({ hfSendAfterSec: n }).hfSendAfterSec, n)
-eq('pause junk -> 2 s', sanitize({ hfSendAfterSec: 7 }).hfSendAfterSec, 2)
-has('a landed hands-free take counts down with its own pause', /const delay = hfT \? \(t\.hfSendNow \? 1 : P\(\)\.hfSendAfterSec\) : P\(\)\.autoSendDelaySec/)
+// ── decision 2 (revised, feat-hfsend): "Send after a pause" is optional, off by default, any 0.5-30 s ──
+eq('send after a pause: off by default', sanitize({}).hfPauseSend, false)
+eq('pause length: 2 s default', sanitize({}).hfPauseSec, 2)
+has('a landed hands-free take counts down with its own pause', /const delay = hfT \? hfDelay\(t\) : P\(\)\.autoSendDelaySec/)
+has('the pause countdown only when pause-send is on ("send it" 1 s, a sending stop 0 s)', /const hfDelay = t => \(t\.hfSendNow \? 1 : t\.hfStopSend \? 0 : P\(\)\.hfPauseSend \? P\(\)\.hfPauseSec : 0\)/)
 has('a new take cancels the countdown (its words land in the same draft)', /cancelCountdown\(key, ''\) \/\/ a new take for this chat restarts auto-send when it lands/)
 has('a take that comes to nothing resumes the interrupted send', /if \(t\.hf \|\| t\.hfHadCd\) hfResume\(t\)/)
 has('push-to-talk keeps its own Auto-send setting', /if \(hfT \? t\.hfNoSend : !P\(\)\.autoSend\) continue/)
@@ -203,15 +203,15 @@ eq('status: sending during the pause bar', hfStatus({ sending: true }).id, 'send
 eq('status: speaking wins', hfStatus({ speaking: true, sending: true }).id, 'speaking')
 eq('status: idle = listening', hfStatus({}).id, 'listening')
 
-// ── decision 4: stopping with unsent text leaves it in the composer ──
+// ── decision 4: stopping without sending (✕, idle, errors, or pause-send on) leaves the text in the composer ──
 has('stop marks THIS session\'s pending takes as never sent and cancels their countdown', /for \(const x of S\.takes\) if \(x\.hf && x\.hfSession === ended\) x\.hfNoSend = true\s*for \(const cd of \[\.\.\.countdowns\.values\(\)\]\) if \(cd\.hf && sameChat\(cd, hf\.chat\)\) cancelCountdown\(cd\.key\)/)
-eq('wiring: hfStop never sends', /const hfStop = [\s\S]*?\n {4}\}\n/.exec(orig)?.[0].match(/sendNow|sendAway|submit/) || null, null)
+eq('wiring: hfStop never sends directly (a sending stop goes through the countdown: busy wait, away rules)', /const hfStop = [\s\S]*?\n {4}\}\n/.exec(orig)?.[0].match(/sendNow|sendAway|submit/) || null, null)
 has('a chat switch stops hands-free; scheduled sends keep going to their own chat', /if \(why !== 'switch'\) \{/)
 has('switch check runs on every chat change', /hfCheckChat\(now\)/)
 has('the fresh draft that its own send turned into a chat is the same conversation (only that chat: now busy with it)', /!hf\.chat\.stored && !hf\.chat\.addr && hf\.sentFromDraft && hf\.sentAt && Date\.now\(\) - hf\.sentAt < 10_000 && !!now\.addr && busyFor\(now\.addr\)/)
 has('review: a draft countdown moves with the draft when it becomes a chat', /a send already counting down for the draft moves with it[\s\S]{0,600}startCountdown\(cd\.target, now\.addr, now\.stored, carrier/)
 has('review: only the current session\'s send in its own chat counts as hands-free\'s send', /if \(cd\.hf && cd\.hfSession === hf\.session && hf\.on && sameChat\(cd, hf\.chat\)\) hfSent\(cd\)/)
-has('review: a resumed send keeps its owner and draft guard', /startCountdown\(t\.target, t\.addr, t\.stored, hfCdCarrier\(t\), \{ delay: P\(\)\.hfSendAfterSec, hf: true \}\)/)
+has('review: a resumed send keeps its owner and draft guard', /startCountdown\(t\.target, t\.addr, t\.stored, hfCdCarrier\(t\), \{ delay: P\(\)\.hfPauseSec, hf: true \}\)/)
 has('review: a push-to-talk take during a hands-free send continues it', /const hfT = !!t\.hf \|\| \(t\.hfHadCd && hf\.on && sameChat\(t, hf\.chat\)\)/)
 has('review: a closed hands-free tile falls back to the composer showing the chat', /if \(tileGone\(\{ target: hf\.target \}\)\) hf\.target = focusedTarget\(\)/)
 has('review: a clearly spoken "thank you" is kept', /if \(!kind && t\.hfVoicedMs < 1200 && isHallucination\(t\.text\)\) t\.text = ''/)
@@ -266,7 +266,7 @@ eq('start/stop key: never the second trigger', sanitize({ trigger2: { kind: 'key
 eq('turn off after: 5 min default, 2/5/15/30 kept', [sanitize({}).hfIdleMin, sanitize({ hfIdleMin: 15 }).hfIdleMin, sanitize({ hfIdleMin: 9 }).hfIdleMin], [5, 15, 5])
 eq('keep listening + mic tap + commands on by default', [sanitize({}).hfKeepListening, sanitize({}).hfMicTap, sanitize({}).hfCommands], [true, true, true])
 eq('sanitize is idempotent with hands-free prefs', (() => {
-  const once = sanitize({ handsFree: true, hfTrigger: { kind: 'mouse', button: 4 }, hfSendAfterSec: 0, hfStopPhrase: 'Bye now', speakReplies: true, speakMax: 'all' })
+  const once = sanitize({ handsFree: true, hfTrigger: { kind: 'mouse', button: 4 }, hfPauseSend: true, hfPauseSec: 7.5, hfStopPhrase: 'Bye now', speakReplies: true, speakMax: 'all' })
   return JSON.stringify(sanitize(once)) === JSON.stringify(once)
 })(), true)
 has('Hermes keybinding registered (unbound)', /area: 'keybinds'[\s\S]{0,200}defaults: \[\], label: 'Better Voice: start\/stop hands-free'/)

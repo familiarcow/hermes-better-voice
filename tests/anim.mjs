@@ -122,7 +122,7 @@ eq('sendFill halfway', sendFill(0.5), 0.625)
   eq('CSS: no hard-coded durations/easings', stray, [])
   eq('CSS: every animated rule found', decls.length > 15, true)
   eq('previewSpans uses wordKinds + lw-wc + lw-unconfirmed', /wordKinds\(t\.pv\?\.words/.test(plugin) && plugin.includes("'lw-w lw-wc'") && plugin.includes("' lw-unconfirmed'"), true)
-  eq('Nested takes an open flag (smooth reveal)', (plugin.match(/Nested\('[a-zA-Z]+', p\.[a-zA-Z]+, \[/g) || []).length, 5) // duck, auto-send, hands-free, its voice commands, spoken replies
+  eq('Nested takes an open flag (smooth reveal)', (plugin.match(/Nested\('[a-zA-Z]+', p\.[a-zA-Z]+, \[/g) || []).length, 6) // duck, auto-send, hands-free, its pause, its voice commands, spoken replies
   eq('no LAND_MS / hard-coded row timeout left', /LAND_MS|\}, 160\)/.test(plugin), false)
 }
 

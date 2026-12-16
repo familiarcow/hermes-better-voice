@@ -158,7 +158,8 @@ switched in **Settings → Plugins → Better Voice → Engines** without downlo
 - **Sending:** auto-send after transcribing (off by default) with its delay, and include attachments.
 - **Hermes interface:** Hermes's own voice-conversation button is hidden by default (hands-free replaces it); turn this off to show it again.
 - **Hands-free:** **Hands-free mode** (off by default) and, under it: **Start/stop key**, **Tap the mic to start**,
-  **Double-tap Space to start** (off by default), **Send after a pause of** (1 / **2** / 3 / 5 / 8 s / Never),
+  **Double-tap Space to start** (off by default), **Send after a pause** (off by default; when on, a **Pause
+  length** of 0.5–30 s, 2 s to start),
   **Keep listening after Hermes replies**, **Turn off after** (2 / **5** / 15 / 30 min) and **Voice commands** with
   the three phrases. **Spoken replies** (off by default) and **Speak at most** sit under **Sound**. See
   [Hands-free mode](#hands-free-mode).
@@ -210,9 +211,14 @@ it in one of these ways:
 
 While it is on, the microphone stays open (macOS shows its mic indicator). Each thing you say becomes a normal
 Better Voice take: you see the live words, and the accurate text lands in the composer, where you can still edit
-it. When you stop talking for the pause you chose (2 s by default), a bar fills and the message sends. Start
-talking again before the bar fills and your words are added to the same message. After Hermes answers it is
-already listening for your next message. Hold-to-talk keeps working as before.
+it. Pauses don't send anything: **the message sends when you stop hands-free** (or when you say "send it", which
+sends straight away and keeps listening). After Hermes answers it is already listening for your next message.
+Hold-to-talk keeps working as before.
+
+- **Send after a pause** (off by default): turn it on to have the message send by itself after you stay quiet for
+  the **Pause length** you set (any value from 0.5 to 30 s, in half seconds; 2 s to start). A bar fills first;
+  start talking again before it fills and your words are added to the same message. With it on, stopping
+  hands-free leaves unsent text in the composer instead of sending it.
 
 - **While Hermes is replying** it keeps listening. Your next message waits and goes as soon as the reply has
   finished. It never interrupts a reply.
@@ -220,12 +226,20 @@ already listening for your next message. Hold-to-talk keeps working as before.
   message: **"send it"** sends now, **"scratch that"** throws away what you just said (said on its own, the
   previous thing you said), **"stop listening"** turns hands-free off. You can change each phrase, or clear it to
   turn that command off. "Can you send it" said in one breath is just text.
-- **Stopping** (the start/stop key, the mic, the ✕ on the hands-free row, "stop listening", or 5 minutes without
-  speech) leaves anything unsent in the composer. Escape still throws away the take you're in.
+- **Stopping sends** (with Send after a pause off): the start/stop key or button, a tap on the mic, double-tap
+  Space, ⌘K or your keybinding, the HUD/Portal **Voice dictation** menu row, or "stop listening" turn hands-free
+  off and send what it put in the composer. A take still being transcribed lands first, in order, then the
+  message goes to the chat it belongs to; if Hermes is still replying it waits and goes right after. A cough as
+  the last take doesn't stop the send.
+- **Stopping without sending:** the ✕ on the hands-free row, Escape (throws away the take you're in, or cancels
+  a send that is waiting), switching chats, a microphone error, turning Hands-free mode off in Settings, and
+  turning itself off after 5 minutes without speech. That last one leaves a row in the composer saying so and
+  that your message is still there, not sent.
 - **Switching chats** stops hands-free. A send that was already counting down still goes to the chat you said it
   in, never the one you switched to.
-- The composer shows one **Hands-free** row the whole time: *Listening*, *Sending after the pause*, *Waiting for
-  Hermes to finish, then sending*, or *Speaking the reply*, with a ✕ to stop. The mic shows quiet bars in your
+- The composer shows one **Hands-free** row the whole time, saying what will send the message: *Listening · sends
+  when you stop* (or *· sends after a 2 s pause*), *Sending*, *Waiting for Hermes to finish, then sending*, or
+  *Speaking the reply*, with a ✕ that stops without sending. The mic shows quiet bars in your
   accent colour at the room's level and turns red while you talk. With *Reduce motion* the bars stay still.
 - **Spoken replies** (Settings → Sound, off by default) read Hermes's answer aloud with your Mac's own voice
   (macOS `say`; nothing to download), up to **2 sentences** by default (or 1 paragraph, or everything). It stops the
