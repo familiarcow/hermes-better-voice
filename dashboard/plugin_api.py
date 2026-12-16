@@ -214,9 +214,9 @@ async def engines():
 @router.post('/engines')
 async def set_engines(request: Request):
     b = await _json(request)
-    pv, fn = b.get('preview'), b.get('final')
+    pv, fn, st = b.get('preview'), b.get('final'), b.get('transcribe_while_recording')
     try:
-        return await asyncio.to_thread(_engine_mod().set_engines, pv, fn)
+        return await asyncio.to_thread(_engine_mod().set_engines, pv, fn, st)
     except ValueError as ex:
         return _bad(str(ex)[:80])
 
