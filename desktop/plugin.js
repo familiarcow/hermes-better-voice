@@ -651,6 +651,7 @@ export default {
       S.recording = null
       t.stopped = true
       t.stopAt = Date.now()
+      startProg() // progress bar starts on a local guess; the server estimate refines it
       clearInterval(ticker)
       delete root.dataset.lw
       cancelAnimationFrame(raf)
@@ -798,6 +799,7 @@ export default {
               t.aborted = false
               t.state = 'processing'
               t.stopAt = Date.now()
+              startProg() // progress bar starts on a local guess; the server estimate refines it
               if (!S.takes.includes(t)) S.takes.push(t)
               notify()
               if (t.sent < t.n * 2) pump(t)
@@ -846,10 +848,15 @@ export default {
       t.etaEnd = now + ms
       startProg()
     }
+    // Until (or unless: older server) the server sends an estimate, guess from the take length: ~0.5 s per
+    // audio second + 1 s, the large-v3-turbo speed measured on an M-series mini.
+    const guessEnd = t => t.stopAt + 1000 + (t.n / 16) * 0.5
     const progOf = t => {
-      if (!t.etaEnd) return t.prog || 0
-      const span = Math.max(300, t.etaEnd - t.etaStart)
-      const lin = (Date.now() - t.etaStart) / span
+      if (!t.etaEnd && !t.stopAt) return t.prog || 0
+      const start = t.etaEnd ? t.etaStart : t.stopAt
+      const end = t.etaEnd || guessEnd(t)
+      const span = Math.max(300, end - start)
+      const lin = (Date.now() - start) / span
       const p = lin < 0.85 ? lin : 0.85 + 0.13 * (1 - Math.exp(-(lin - 0.85) * 3))
       return Math.max(t.prog || 0, Math.min(0.98, p))
     }
@@ -859,7 +866,7 @@ export default {
       const frame = () => {
         progRaf = 0
         if (disposed) return
-        const live = S.takes.filter(t => t.state === 'processing' && t.etaEnd)
+        const live = S.takes.filter(t => t.state === 'processing' && (t.etaEnd || t.stopAt))
         for (const t of live) {
           t.prog = progOf(t)
           const el = document.querySelector(`[data-lw-prog="${t.id}"]`)
@@ -1701,6 +1708,7 @@ export default {
         t.state = 'processing'
         t.failSince = 0
         t.stopAt = Date.now() // fresh auto-abort window for the retry
+        startProg() // progress bar starts on a local guess; the server estimate refines it
         t.aborted = false
         S.takes.push(t)
         try {
