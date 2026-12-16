@@ -3,7 +3,7 @@ version: 1.0.3
 author: FamiliarCow
 license: MIT
 requires_hermes: ">=0.23.0"
-description: "Fully local dictation for Hermes Desktop: live word-by-word text, accurate final text, overlapping takes, queued send. No cloud."
+description: "Fully local dictation for Hermes Desktop: live word-by-word text, accurate final text, overlapping takes, queued send. No cloud. Set up with setup_runtime.py, or ask Hermes to \"set up Better Voice\"."
 provides_transcription_providers:
   - better_voice
 provides_tools: []
