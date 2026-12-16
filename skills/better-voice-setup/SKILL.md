@@ -60,7 +60,8 @@ Only if the user asks, or step 3 shows a poor fit. Recommendations:
 - **CPU only (Linux, Windows, older macOS):** the pick (faster-whisper large-v3-turbo) is accurate but takes ~4 s
   per take. For speed in English: `--final faster-whisper:small.en` (less accurate).
 - **NVIDIA GPU:** keep the pick; faster-whisper uses CUDA automatically when Hermes can see the GPU.
-- **Battery / quietest:** `--preview none` (no live words, nothing runs while you talk).
+- **Battery / quietest:** `--preview none`, plus Settings → Engines → Transcribe while recording: **Off** (then
+  nothing runs while they talk).
 - **Punctuated live preview:** `--preview moonshine` (about one CPU core; not on Intel Macs or macOS 14).
 Re-run setup with those flags (dry run first, then ask). Engines already installed can also be switched without
 downloads in Settings → Plugins → Better Voice → Engines.
