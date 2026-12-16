@@ -6,7 +6,9 @@ dashboard/plugin_api.py). No network. Local only.
 - Take: audio buffer + state machine (recording -> queued -> finalizing -> done / error / cancelled).
 - WorkerPool: up to 2 Moonshine worker processes (worker.py, one stream each). A worker is released as soon
   as Moonshine's end-of-audio flush returns (<= ~1 s), NOT after the slow turbo pass.
-- Turbo: one FIFO thread running faster-whisper (large-v3-turbo by default) via the vendored vendor/local_stt.py.
+- Turbo: one FIFO thread; each take goes to a FinalBackend picked by _final_chain() (config > backends.json profile
+  > in-process faster-whisper): SubprocessFinal (a persistent worker in a plugin-owned venv, JSON lines, killed and
+  respawned on timeout) or InProcessFasterWhisper (the vendored vendor/local_stt.py), which is also the fallback.
 - Every ended take is spooled to $HERMES_HOME/better-voice/spool/<id>.wav (0600) BEFORE it is queued, and
   unacked spool files are re-queued on engine start.
 """
@@ -54,6 +56,7 @@ EST_LOAD_DEFAULT_S = 3.0              # first-guess cold model load
 EST_HIST = 24                         # warm decodes kept for the timing fit
 EST_RECENT = 50                       # predicted-vs-actual rows kept in eta.json
 WEDGED_SLOT_TIMEOUT_S = 2             # slot wait while an earlier decode is wedged (fail fast to 'busy')
+FINAL_START_TIMEOUT_S = 120.0         # subprocess final worker: import + model load + warm-up decode (first-ever Metal compile ~3 s)
 
 
 def _home():
@@ -96,6 +99,148 @@ def _local():
 
 
 _log = logging.getLogger('better_voice')
+PLUGIN_DIR = Path(__file__).resolve().parent
+_BK = None
+
+
+def _backends():
+    """The engine registry (backends.py, plain data), loaded once per process."""
+    global _BK
+    with _LOCAL_LOCK:
+        if _BK is None:
+            spec = importlib.util.spec_from_file_location('_better_voice_backends', PLUGIN_DIR / 'backends.py')
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _BK = mod
+        return _BK
+
+
+def _bv_cfg():
+    """stt.better_voice (or the pre-rename stt.live_whisper) from Hermes config; {} if unreadable."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        stt = (load_config_readonly() or {}).get('stt') or {}
+        s = stt.get('better_voice') or stt.get('live_whisper') or {}
+        return s if isinstance(s, dict) else {}
+    except Exception:
+        return {}
+
+
+def _cfg_str(s, *keys, default='auto'):
+    for k in keys:
+        v = s.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return default
+
+
+_WARNED = set()
+
+
+def _warn_once(msg, *args):
+    key = msg % args
+    if key not in _WARNED:
+        _WARNED.add(key)
+        _log.warning(msg, *args)
+
+
+_FW_OK = None
+
+
+def _fw_available():
+    """In-process faster-whisper (the vendored path) is importable in this Python."""
+    global _FW_OK
+    if _FW_OK is None:
+        try:
+            _FW_OK = bool(_local().library_available())
+        except Exception:
+            _FW_OK = False
+    return _FW_OK
+
+
+def _final_chain(model=None, prompt=None, language=None):
+    """Ordered [(backend, model)] for one final pass: the chosen engine first, then in-process faster-whisper as the
+    fallback. Priority: per-take model > stt.better_voice.final_backend/final_model > the profile setup wrote to
+    $RT/backends.json > faster-whisper (exactly the pre-registry behaviour when there is no manifest)."""
+    bk = _backends()
+    rt = _rt()
+    s = _bv_cfg()
+    b = _cfg_str(s, 'final_backend', 'final_engine')
+    fm = _cfg_str(s, 'final_model')
+    want = model or (None if fm == 'auto' else fm)
+    prof = (bk.read_manifest(rt).get('profile') or {}).get('final') or {}
+    order = []
+    if b != 'auto':
+        if b in bk.FINAL:
+            order.append(b)
+        else:
+            _warn_once('stt.better_voice.final_backend=%r is not a known engine; using auto', b)
+    if prof.get('backend') in bk.FINAL:
+        order.append(prof['backend'])
+    order += [n for n in bk.FINAL_AUTO_ORDER] + ['faster-whisper']
+    others = {m for n, e in bk.FINAL.items() if n != 'faster-whisper' for m in e['models']}
+
+    def fw_model(m):
+        # faster-whisper takes any of its own aliases (validated by local.settings), but not another engine's model id
+        return m if (m and (m in bk.FINAL['faster-whisper']['models'] or m not in others)) else 'large-v3-turbo'
+
+    lang = (language or _stt_language() or '').split('-')[0].lower()
+    has_prompt = bool(prompt) if isinstance(prompt, str) else bool(_stt_prompt())
+    primary, seen = None, set()
+    for name in order:
+        if name in seen:
+            continue
+        seen.add(name)
+        e = bk.FINAL[name]
+        if name == 'faster-whisper':
+            m = fw_model(want)
+        elif want and want in e['models']:
+            m = want
+        elif want and name != b:
+            continue  # an auto-picked engine that cannot run the requested model: keep looking (faster-whisper can)
+        else:
+            m = prof.get('model') if (name == prof.get('backend') and prof.get('model') in e['models']) else e['default_model']
+        ok = _fw_available() if e.get('in_process') else bk.installed(rt, 'final', name, m)
+        if not ok:
+            if name == b:
+                _warn_once('final engine %s (%s) is not installed here; falling back', name, m)
+            continue
+        if not e.get('prompt') and has_prompt:
+            _log.info('final pass: %s has no prompt support and this take has a prompt; routing to a Whisper engine', name)
+            continue
+        langs = e.get('languages', 'all')
+        if lang and langs != 'all' and lang not in langs:
+            _log.info('final pass: %s does not support language %r; routing to a Whisper engine', name, lang)
+            continue
+        primary = (name, m)
+        break
+    chain = [primary] if primary else []
+    if primary and primary[0] != 'faster-whisper' and _fw_available():
+        chain.append(('faster-whisper', fw_model(want)))
+    return chain
+
+
+def _stt_section():
+    try:
+        from hermes_cli.config import load_config_readonly
+        s = (load_config_readonly() or {}).get('stt') or {}
+        return s if isinstance(s, dict) else {}
+    except Exception:
+        return {}
+
+
+def _stt_language():
+    s = _stt_section()
+    loc = s.get('local') if isinstance(s.get('local'), dict) else {}
+    v = loc.get('language') or s.get('language')
+    return v if isinstance(v, str) else ''
+
+
+def _stt_prompt():
+    s = _stt_section()
+    loc = s.get('local') if isinstance(s.get('local'), dict) else {}
+    v = loc.get('initial_prompt') or s.get('prompt')
+    return v if isinstance(v, str) else ''
 
 
 class Worker:
@@ -274,6 +419,8 @@ class Take:
         self.created = self.last_io = time.monotonic()
         self.wall = time.time()
         self.est_s = None                 # expected final-pass seconds, fixed when turbo picks the take up
+        self.route = None                 # [(backend, model)] chosen when turbo picks the take up (first = primary)
+        self.engine = ''                  # backend that produced (or last attempted) the final text
         self.fin_at = None
         self.done = threading.Event()
         self.lock = threading.RLock()
@@ -379,6 +526,8 @@ class Take:
         d = {'take_id': self.id, 'state': self.state, 'partial': self.partial, 'live': bool(self.live and self.state == 'recording')}
         if self.state in ('done', 'error'):
             d.update(text=self.text, source=self.source)
+            if self.engine and self.source == 'turbo':
+                d['engine'] = self.engine
             if self.error:
                 d['error'] = self.error
         if self.state == 'queued':
@@ -391,23 +540,430 @@ class Take:
         return d
 
 
+class FinalBackend:
+    """One final-pass engine. run() is called on the turbo FIFO thread, one take at a time, and returns the text.
+
+    run(take, path, model, settings, cap) must: honour the per-take wall-clock cap (raise TimeoutError('timeout')),
+    report progress through turbo._progress(take, name) where it can, and call turbo._learn() with its timings.
+    """
+    name = ''
+    whisper = True            # decodes in 30 s windows (drives the ETA model)
+
+    def __init__(self, turbo):
+        self.t = turbo
+
+    def is_warm(self, model):
+        return False
+
+    def wedged(self):
+        return False
+
+    def prewarm(self, model):
+        pass
+
+    def shutdown(self):
+        pass
+
+
+class InProcessFasterWhisper(FinalBackend):
+    """faster-whisper via the vendored vendor/local_stt.py, inside the Hermes process (the original final pass).
+
+    Honest limitation: Python cannot kill a thread, so a wedged decode keeps running (and keeps holding the vendored
+    single-slot SLOT) until it returns on its own, if ever. We cope with that by:
+      - giving up on THIS take ('timeout') and moving on with the queue;
+      - remembering the thread in self.stuck -> health() reports turbo 'wedged';
+      - while wedged, later takes wait only WEDGED_SLOT_TIMEOUT_S for the slot and then fail as 'busy'
+        (falling back to the preview text when there is one) instead of 180 s each;
+      - the stuck thread releases the slot in its own finally, so if it ever finishes, turbo recovers.
+    """
+    name = 'faster-whisper'
+
+    def __init__(self, turbo):
+        super().__init__(turbo)
+        self.warm = set()
+        self.stuck = []
+        self.lock = threading.Lock()
+
+    def is_warm(self, model):
+        return model in self.warm and bool(getattr(_local(), '_MODELS', None))
+
+    def wedged(self):
+        with self.lock:
+            self.stuck = [t for t in self.stuck if t.is_alive()]
+            return bool(self.stuck)
+
+    def _locked(self, take, path, model):
+        from hermes_cli.config import load_config_readonly
+        local = _local()
+        root = copy.deepcopy(load_config_readonly())
+        root.setdefault('stt', {})['provider'] = 'local'
+        cfg = local.settings(root, model=model, language=take.language, prompt=take.prompt,
+                             prompt_present=isinstance(take.prompt, str))
+        if cfg is None:
+            raise RuntimeError('stt_unavailable')
+        self.t.ran = True
+        t0 = time.monotonic()
+        local.load_model(_home(), cfg)  # cached after the first call; timed separately so loads don't skew the rate
+        t1 = time.monotonic()
+        speech = {}
+        cb = self.t._progress(take, self.name)
+
+        def prog(ev, v):
+            if ev == 'speech_s':
+                speech['s'] = float(v or 0)
+            cb(ev, v)
+        text = local.decode_local(path, owner_home=_home(), settings=cfg, max_seconds=600, progress=prog)
+        self.warm.add(model)
+        try:
+            self.t._learn(self.name, t1 - t0, time.monotonic() - t1, speech.get('s', self.t.audio_s(take)))
+        except Exception:
+            pass
+        return text
+
+    def run(self, take, path, model, cap):
+        local = _local()
+        wait = WEDGED_SLOT_TIMEOUT_S if self.wedged() else TURBO_SLOT_TIMEOUT_S
+        if not local.SLOT.acquire(timeout=wait):
+            raise RuntimeError('busy')
+        box = {}
+
+        def work():
+            # SLOT is a plain threading.Lock, so releasing it from this thread is legal.
+            try:
+                box['text'] = self._locked(take, path, model)
+            except BaseException as ex:  # noqa: BLE001 - surfaced to the FIFO thread via box
+                box['err'] = ex
+            finally:
+                local.SLOT.release()
+
+        th = threading.Thread(target=work, daemon=True, name=f'better-voice-decode-{take.id}')
+        try:
+            th.start()
+        except Exception:
+            local.SLOT.release()
+            raise
+        th.join(cap)
+        if th.is_alive():
+            with self.lock:
+                self.stuck.append(th)
+            raise TimeoutError('timeout')
+        if 'err' in box:
+            raise box['err']
+        return box.get('text', '')
+
+
+def _wav_ok(path):
+    try:
+        with wave.open(str(path)) as w:
+            return w.getframerate() == 16000 and w.getnchannels() == 1 and w.getsampwidth() == 2
+    except Exception:
+        return False
+
+
+def _clean_env():
+    env = {k: v for k, v in os.environ.items() if k not in ('PYTHONPATH', 'PYTHONHOME', 'VIRTUAL_ENV')}
+    env.update(HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', HF_HUB_DISABLE_TELEMETRY='1', TOKENIZERS_PARALLELISM='false')
+    return env
+
+
+class SubprocessFinal(FinalBackend):
+    """A final-pass engine in its own plugin-owned venv: one persistent worker process, JSON lines both ways.
+
+    in : {"id", "wav" (16 kHz mono s16 path), "language", "prompt", "no_speech_threshold", "logprob_threshold"}
+    out: {"t":"ready","load_s"} once (after a warm-up decode) | {"t":"progress","id","ev","v"} |
+         {"t":"result","id","text","decode_s","speech_s"} | {"t":"error","id","msg"}
+    A take that blows its cap kills the worker (no wedged thread: the next take respawns it). A worker that dies or
+    fails to start raises, and Turbo falls back to in-process faster-whisper, then the preview text."""
+
+    def __init__(self, turbo, name):
+        super().__init__(turbo)
+        bk = _backends()
+        self.name = name
+        self.e = bk.FINAL[name]
+        self.whisper = bool(self.e.get('whisper'))
+        self.proc = None
+        self.model = None
+        self.q = None
+        self.seq = 0
+        self.tail = []
+        self.lock = threading.Lock()      # spawn/kill
+        self.prewarming = False
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def is_warm(self, model):
+        return self.alive() and self.model == model
+
+    def _reader(self, proc, q):
+        try:
+            for line in proc.stdout:
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(msg, dict):
+                    q.put(msg)
+        except Exception:
+            pass
+        finally:
+            q.put({'t': 'eof'})
+
+    def _drain(self, proc):
+        try:
+            for line in proc.stderr:
+                s = line.decode('utf-8', 'replace').rstrip()
+                if s:
+                    self.tail = (self.tail + [s])[-20:]
+                    _log.debug('%s worker: %s', self.name, s)
+        except Exception:
+            pass
+
+    def _spawn(self, model):
+        """Start a worker for `model` and wait for its warm-up. Caller holds self.lock. Returns seconds taken."""
+        bk = _backends()
+        rt = _rt()
+        self._kill_locked()
+        py = bk.venv_python(rt, self.e['venv'])
+        script = PLUGIN_DIR / self.e['worker']
+        mdir = bk.model_dir(rt, 'final', self.name, model)
+        if not (py.exists() and script.exists() and bk.model_installed(rt, 'final', self.name, model)):
+            raise RuntimeError(f'{self.name} runtime missing')
+        t0 = time.monotonic()
+        self.tail = []
+        proc = subprocess.Popen([str(py), '-I', str(script), str(mdir)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, bufsize=0, env=_clean_env(), cwd=str(mdir))
+        q = queue.Queue()
+        threading.Thread(target=self._reader, args=(proc, q), daemon=True, name=f'better-voice-{self.name}-out').start()
+        threading.Thread(target=self._drain, args=(proc,), daemon=True, name=f'better-voice-{self.name}-err').start()
+        deadline = t0 + FINAL_START_TIMEOUT_S
+        while True:
+            try:
+                msg = q.get(timeout=max(0.05, deadline - time.monotonic()))
+            except queue.Empty:
+                msg = {'t': 'eof', 'msg': 'start timeout'}
+            if msg.get('t') == 'ready':
+                break
+            if msg.get('t') in ('eof', 'error') or time.monotonic() > deadline:
+                self._kill_proc(proc)
+                raise RuntimeError(f'{self.name} worker failed to start: {msg.get("msg") or (self.tail[-1] if self.tail else "exited")}')
+        self.proc, self.q, self.model = proc, q, model
+        _log.info('%s worker ready (%s) in %.2fs', self.name, model, time.monotonic() - t0)
+        return time.monotonic() - t0
+
+    @staticmethod
+    def _kill_proc(proc):
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def _kill_locked(self):
+        proc, self.proc, self.q, self.model = self.proc, None, None, None
+        self._kill_proc(proc)
+
+    def kill(self):
+        with self.lock:
+            self._kill_locked()
+
+    def ensure(self, model):
+        with self.lock:
+            if self.is_warm(model):
+                return 0.0
+            return self._spawn(model)
+
+    def prewarm(self, model):
+        if self.prewarming or self.is_warm(model):
+            return
+        self.prewarming = True
+
+        def go():
+            try:
+                self.ensure(model)
+            except Exception as ex:
+                _log.info('prewarm of %s failed (%r); the take will fall back', self.name, ex)
+            finally:
+                self.prewarming = False
+        threading.Thread(target=go, daemon=True, name=f'better-voice-{self.name}-prewarm').start()
+
+    def _wav_for(self, take, path):
+        """The worker reads 16 kHz mono s16 WAV only (no ffmpeg in its venv). Anything else is converted here with the
+        vendored av-based reader. Returns (path, tmp_to_delete_or_None)."""
+        if _wav_ok(path):
+            return path, None
+        import tempfile
+        audio = _local().pcm(path, 600)  # float32 mono 16 kHz; needs av (Hermes env)
+        import numpy as np
+        fd, tmp = tempfile.mkstemp(suffix='.wav')
+        os.close(fd)
+        _write_wav(tmp, (np.clip(audio, -1.0, 1.0) * 32767).astype('<i2').tobytes())
+        return tmp, tmp
+
+    def run(self, take, path, model, cap):
+        deadline = time.monotonic() + cap
+        wav, tmp = self._wav_for(take, path)
+        try:
+            opts = self.t.settings_for(take)
+            load_s = self.ensure(model)
+            self.t.ran = True
+            with self.lock:
+                proc, q = self.proc, self.q
+                self.seq += 1
+                rid = self.seq
+            if proc is None:
+                raise RuntimeError(f'{self.name} worker gone')
+            req = {'id': rid, 'wav': str(wav), 'language': opts.get('language'), 'prompt': opts.get('initial_prompt'),
+                   'no_speech_threshold': opts.get('no_speech_prob_threshold'), 'logprob_threshold': opts.get('logprob_threshold')}
+            t1 = time.monotonic()
+            try:
+                proc.stdin.write((json.dumps(req) + '\n').encode())
+            except Exception as ex:
+                self.kill()
+                raise RuntimeError(f'{self.name} worker write failed: {ex!r}')
+            cb = self.t._progress(take, self.name)
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    _log.warning('%s: take %s blew its %.0fs cap; killing the worker (respawns on the next take)', self.name, take.id, cap)
+                    self.kill()
+                    raise TimeoutError('timeout')
+                try:
+                    msg = q.get(timeout=min(left, 1.0))
+                except queue.Empty:
+                    continue
+                t = msg.get('t')
+                if t == 'eof':
+                    self.kill()
+                    raise RuntimeError(f'{self.name} worker exited: {self.tail[-1] if self.tail else "no output"}')
+                if msg.get('id') != rid:
+                    continue
+                if t == 'progress':
+                    try:
+                        cb(msg.get('ev'), msg.get('v'))
+                    except Exception:
+                        pass
+                elif t == 'result':
+                    dec = time.monotonic() - t1
+                    speech = msg.get('speech_s')
+                    try:
+                        self.t._learn(self.name, load_s, dec, float(speech) if speech is not None else self.t.audio_s(take))
+                    except Exception:
+                        pass
+                    return msg.get('text') or ''
+                elif t == 'error':
+                    raise RuntimeError(f'{self.name}: {msg.get("msg") or "error"}')
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+    def shutdown(self):
+        self.kill()
+
+
 class Turbo:
+    """The final pass: one FIFO thread; each take goes to its FinalBackend (see _final_chain), with fallbacks."""
+
     def __init__(self, engine):
         self.e = engine
         self.q = queue.Queue()
         self.t = None
         self.lock = threading.Lock()
         self.ran = False
-        self.stuck = []           # decode threads that blew their per-take cap and are still running
-        # Progress estimate, learned on this machine: decode seconds per audio second, plus model load time.
-        self.rate = None          # extra seconds per speech second (fitted)
-        self.base = None          # seconds per 30 s Whisper window (fitted)
-        self.load_s = None        # EWMA of a cold model load
-        self.warm = set()         # final model names loaded in this process
+        self.backends = {'faster-whisper': InProcessFasterWhisper(self)}
+        # Progress estimate, learned on this machine per backend: {name: {hist, rate, base, load_s}}.
+        #   hist: recent warm decodes [(audio_s, decode_s)], fitted to decode = base * windows + rate * audio
+        #   (Whisper backends: windows = 30 s windows; other backends: windows = 1, i.e. a plain linear fit).
+        self.tm = {}
+        self.active = None        # backend of the running / most recent final pass
         self.cur = None           # take currently decoding
-        self.hist = []            # recent warm decodes [(audio_s, decode_s)], fitted to decode = base + rate * audio
-        self.recent = []          # recent takes {audio, predicted, actual} for accuracy checks (eta.json)
+        self.recent = []          # recent takes {audio, predicted, actual, backend} for accuracy checks (eta.json)
         self._restore()
+
+    # ---- backends ----
+    def backend(self, name):
+        with self.lock:
+            b = self.backends.get(name)
+            if b is None:
+                b = self.backends[name] = SubprocessFinal(self, name)
+            return b
+
+    def route(self, take):
+        return _final_chain(take.model, take.prompt, take.language)
+
+    def settings_for(self, take):
+        """language / prompt / thresholds for a take, validated by the vendored settings() (same rules for every engine)."""
+        from hermes_cli.config import load_config_readonly
+        root = copy.deepcopy(load_config_readonly())
+        root.setdefault('stt', {})['provider'] = 'local'
+        cfg = _local().settings(root, model='large-v3-turbo', language=take.language, prompt=take.prompt,
+                                prompt_present=isinstance(take.prompt, str))
+        if cfg is None:
+            raise RuntimeError('stt_unavailable')
+        return cfg
+
+    def prewarm(self):
+        """A take started recording: get its final engine loaded while the user talks (subprocess engines only)."""
+        try:
+            chain = _final_chain()
+            if chain and chain[0][0] != 'faster-whisper':
+                self.backend(chain[0][0]).prewarm(chain[0][1])
+        except Exception:
+            pass
+
+    def shutdown(self):
+        with self.lock:
+            bs = list(self.backends.values())
+        for b in bs:
+            try:
+                b.shutdown()
+            except Exception:
+                pass
+
+    # ---- timing state per backend ----
+    def _st(self, name):
+        st = self.tm.get(name)
+        if st is None:
+            st = self.tm[name] = {'hist': [], 'rate': None, 'base': None, 'load_s': None}
+        return st
+
+    def _whisper(self, name):
+        e = _backends().FINAL.get(name) or {}
+        return bool(e.get('whisper', True))
+
+    def _defaults(self, name):
+        e = _backends().FINAL.get(name) or {}
+        est = e.get('est') or {}
+        return est.get('window_s', EST_BASE_DEFAULT_S), est.get('load_s', EST_LOAD_DEFAULT_S)
+
+    # legacy single-backend views (tests and logs read these): the active backend's fit
+    @property
+    def base(self):
+        return self._st(self.active or 'faster-whisper')['base']
+
+    @property
+    def rate(self):
+        return self._st(self.active or 'faster-whisper')['rate']
+
+    @property
+    def hist(self):
+        return self._st(self.active or 'faster-whisper')['hist']
+
+    @property
+    def load_s(self):
+        return self._st(self.active or 'faster-whisper')['load_s']
 
     # ---- persisted timing model (survives gateway restarts) ----
     @staticmethod
@@ -417,32 +973,49 @@ class Turbo:
     def _restore(self):
         try:
             d = json.loads(self._eta_path().read_text())
-            self.hist = [(float(a), float(s)) for a, s in d.get('hist', [])][-EST_HIST:]
-            self.recent = [r for r in d.get('recent', []) if isinstance(r, dict)][-EST_RECENT:]
-            if isinstance(d.get('load_s'), (int, float)):
-                self.load_s = float(d['load_s'])
-            self._fit()
         except Exception:
-            pass  # no file yet / unreadable: start from the default guesses
+            return  # no file yet / unreadable: start from the default guesses
+        # top level = faster-whisper (the pre-registry format, still readable by older versions); others under 'backends'
+        blocks = {'faster-whisper': d}
+        for k, v in (d.get('backends') or {}).items():
+            if isinstance(v, dict) and k != 'faster-whisper':
+                blocks[k] = v
+        for name, b in blocks.items():
+            try:
+                st = self._st(name)
+                st['hist'] = [(float(a), float(s)) for a, s in b.get('hist', [])][-EST_HIST:]
+                if isinstance(b.get('load_s'), (int, float)):
+                    st['load_s'] = float(b['load_s'])
+                self._fit(name)
+            except Exception:
+                continue
+        self.recent = [r for r in d.get('recent', []) if isinstance(r, dict)][-EST_RECENT:]
 
     def _save(self):
         try:
             p = self._eta_path()
             p.parent.mkdir(parents=True, exist_ok=True)
+            fw = self._st('faster-whisper')
+            out = {'hist': fw['hist'], 'load_s': fw['load_s'], 'rate': fw['rate'], 'base': fw['base'], 'recent': self.recent,
+                   'backends': {n: {k: st[k] for k in ('hist', 'load_s', 'rate', 'base')}
+                                for n, st in self.tm.items() if n != 'faster-whisper' and st['hist']}}
             tmp = p.with_suffix('.tmp')
-            tmp.write_text(json.dumps({'hist': self.hist, 'load_s': self.load_s, 'recent': self.recent,
-                                       'rate': self.rate, 'base': self.base}))
+            tmp.write_text(json.dumps(out))
             os.replace(tmp, p)
         except Exception:
             pass
 
-    def _fit(self):
-        """Fit decode = per_window * windows + rate * seconds (least squares, no intercept).
-        self.base holds per-window cost, self.rate the small per-speech-second cost."""
-        h = self.hist
+    def _win(self, name, a):
+        return self.windows(a) if self._whisper(name) else 1
+
+    def _fit(self, name):
+        """Fit decode = per_window * windows + rate * seconds (least squares, no intercept). For non-Whisper backends
+        windows is 1, so per_window is the fixed per-take cost and this is an ordinary linear fit."""
+        st = self._st(name)
+        h = st['hist']
         if not h:
             return
-        X = [(self.windows(a), a) for a, _ in h]
+        X = [(self._win(name, a), a) for a, _ in h]
         y = [s for _, s in h]
         s11 = sum(w * w for w, _ in X); s12 = sum(w * a for w, a in X); s22 = sum(a * a for _, a in X)
         b1 = sum(w * v for (w, _), v in zip(X, y)); b2 = sum(a * v for (_, a), v in zip(X, y))
@@ -452,12 +1025,13 @@ class Turbo:
         if n >= 3 and det > 1e-9 and spread >= 4.0:
             per = (b1 * s22 - b2 * s12) / det
             rate = (s11 * b2 - s12 * b1) / det
-            if per > 0.05 and 0 <= rate < 1:
-                self.base, self.rate = min(per, 60.0), rate
+            if per > 0.01 and 0 <= rate < 1:
+                st['base'], st['rate'] = min(per, 60.0), rate
                 return
         # too few / too similar takes: keep the default per-second cost, the rest is per-window
-        self.rate = EST_RATE_DEFAULT
-        self.base = max(0.05, sum(v - EST_RATE_DEFAULT * a for (w, a), v in zip(X, y)) / sum(w for w, _ in X))
+        rate = EST_RATE_DEFAULT if self._whisper(name) else 0.0
+        st['rate'] = rate
+        st['base'] = max(0.01, sum(v - rate * a for (w, a), v in zip(X, y)) / sum(w for w, _ in X))
 
     # ---- progress estimate (cosmetic: drives the desktop row's loading bar) ----
     @staticmethod
@@ -469,44 +1043,53 @@ class Turbo:
                 return 0.0
         return len(take.pcm) / 32000
 
-    def _final_name(self, take):
-        try:
-            from hermes_cli.config import load_config_readonly
-            stt = (load_config_readonly() or {}).get('stt') or {}
-            mine = stt.get('better_voice') or stt.get('live_whisper') or {}
-            return take.model or mine.get('final_model') or 'large-v3-turbo'
-        except Exception:
-            return take.model or 'large-v3-turbo'
-
     @staticmethod
     def windows(audio):
         """Whisper decodes in 30 s windows; each costs about the same regardless of how much speech is in it."""
         return max(1, -(-int(audio * 1000) // 30000))
 
-    def decode_est(self, audio, speech=None):
-        rate = self.rate if self.rate is not None else EST_RATE_DEFAULT
-        win = self.base if self.base is not None else EST_BASE_DEFAULT_S
+    def decode_est(self, audio, speech=None, backend=None):
+        name = backend or self.active or 'faster-whisper'
+        st = self._st(name)
+        dwin, _ = self._defaults(name)
+        rate = st['rate'] if st['rate'] is not None else (EST_RATE_DEFAULT if self._whisper(name) else 0.0)
+        win = st['base'] if st['base'] is not None else dwin
         a = audio if speech is None else speech
-        return win * self.windows(a) + rate * a
+        return win * self._win(name, a) + rate * a
 
-    def estimate(self, take):
-        """Expected seconds for take's whole final pass (load if cold + decode)."""
-        s = self.decode_est(self.audio_s(take))
-        if self._final_name(take) not in self.warm or not getattr(_local(), '_MODELS', None):
-            s += self.load_s if self.load_s is not None else EST_LOAD_DEFAULT_S
+    def _est_for(self, take, name, model):
+        s = self.decode_est(self.audio_s(take), backend=name)
+        if not self.backend(name).is_warm(model):
+            st = self._st(name)
+            s += st['load_s'] if st['load_s'] is not None else self._defaults(name)[1]
         return s
 
-    def _progress(self, take):
-        """Mid-pass correction from faster-whisper: speech length after VAD, then each window's segments."""
+    def estimate(self, take):
+        """Expected seconds for take's whole final pass (load if cold + decode) on the engine it will use."""
+        chain = getattr(take, 'route', None) or self.route(take)
+        if not chain:
+            return self.decode_est(self.audio_s(take), backend='faster-whisper')
+        return self._est_for(take, *chain[0])
+
+    def _progress(self, take, name):
+        """Mid-pass correction: speech length (after VAD where the engine has one), then window/segment completions."""
         st = {'win': 1, 'done': 0, 'last': None}
+        whisper = self._whisper(name)
 
         def cb(ev, v):
             now = time.monotonic()
             el = now - (take.fin_at or now)
             if ev == 'speech_s':
-                st['win'] = self.windows(float(v or 0))
+                st['win'] = self.windows(float(v or 0)) if whisper else 1
                 st['t0'] = now
-                take.est_s = el + self.decode_est(0, float(v or 0))
+                take.est_s = el + self.decode_est(0, float(v or 0), backend=name)
+                return
+            if ev == 'window':  # exact: v = [done, total] (subprocess Whisper workers)
+                done, total = (list(v) + [0, 0])[:2] if isinstance(v, (list, tuple)) else (0, 0)
+                if done and total:
+                    per = (now - st.get('t0', now - el)) / done
+                    left = max(0, total - done)
+                    take.est_s = el + (per * left if left else 0.15)
                 return
             # segments of one window arrive together; a gap means another window finished
             if st['last'] is None or now - st['last'] > 0.3:
@@ -539,13 +1122,13 @@ class Turbo:
     def _ewma(old, new, a=0.35):
         return new if old is None else old * (1 - a) + new * a
 
-    def _learn(self, final, load_s, dec_s, audio):
+    def _learn(self, name, load_s, dec_s, audio):
+        st = self._st(name)
         if load_s > 0.4:
-            self.load_s = self._ewma(self.load_s, load_s)
-        self.warm.add(final)
+            st['load_s'] = self._ewma(st['load_s'], load_s)
         if audio > 0.2:
-            self.hist = (self.hist + [(round(audio, 3), round(dec_s, 3))])[-EST_HIST:]  # audio = speech after VAD
-            self._fit()
+            st['hist'] = (st['hist'] + [(round(audio, 3), round(dec_s, 3))])[-EST_HIST:]  # audio = speech after VAD
+            self._fit(name)
 
     def _record(self, take, ok):
         """After a final pass: log predicted vs actual, keep the last few for accuracy checks, persist."""
@@ -553,11 +1136,11 @@ class Turbo:
             actual = time.monotonic() - (take.fin_at or time.monotonic())
             pred = take.est_s or 0.0
             audio = self.audio_s(take)
-            _log.info('final pass %s: audio %.1fs predicted %.2fs actual %.2fs (%+.0f%%)%s', take.id, audio, pred,
-                      actual, (pred - actual) / actual * 100 if actual > 0 else 0, '' if ok else ' [failed]')
+            _log.info('final pass %s [%s]: audio %.1fs predicted %.2fs actual %.2fs (%+.0f%%)%s', take.id, take.engine or '?',
+                      audio, pred, actual, (pred - actual) / actual * 100 if actual > 0 else 0, '' if ok else ' [failed]')
             if ok:
-                self.recent = (self.recent + [{'audio': round(audio, 2), 'predicted': round(pred, 2),
-                                               'actual': round(actual, 2), 'at': int(time.time())}])[-EST_RECENT:]
+                self.recent = (self.recent + [{'audio': round(audio, 2), 'predicted': round(pred, 2), 'actual': round(actual, 2),
+                                               'backend': take.engine, 'at': int(time.time())}])[-EST_RECENT:]
             self._save()
         except Exception:
             pass
@@ -570,9 +1153,7 @@ class Turbo:
         self.q.put(take)
 
     def wedged(self):
-        with self.lock:
-            self.stuck = [t for t in self.stuck if t.is_alive()]
-            return bool(self.stuck)
+        return any(b.wedged() for b in list(self.backends.values()))
 
     @staticmethod
     def cap_seconds(take):
@@ -585,52 +1166,13 @@ class Turbo:
             secs = len(take.pcm) / 32000
         return max(TURBO_CAP_MIN_S, TURBO_CAP_MULT * secs + TURBO_CAP_PAD_S)
 
-    def _decode_locked(self, take, path):
-        """The actual faster-whisper pass. Caller holds local.SLOT."""
-        from hermes_cli.config import load_config_readonly
-        local = _local()
-        root = copy.deepcopy(load_config_readonly())
-        root.setdefault('stt', {})['provider'] = 'local'
-        stt = root['stt']
-        mine = stt.get('better_voice') or stt.get('live_whisper') or {}
-        # final model: per-take override > stt.better_voice.final_model > large-v3-turbo (stt.local.model is ignored: Hermes defaults it to 'base')
-        final = take.model or mine.get('final_model') or 'large-v3-turbo'
-        cfg = local.settings(root, model=final, language=take.language, prompt=take.prompt,
-                             prompt_present=isinstance(take.prompt, str))
-        if cfg is None:
-            raise RuntimeError('stt_unavailable')
-        self.ran = True
-        t0 = time.monotonic()
-        local.load_model(_home(), cfg)  # cached after the first call; timed separately so loads don't skew the rate
-        t1 = time.monotonic()
-        speech = {}
-        cb = self._progress(take)
-
-        def prog(ev, v):
-            if ev == 'speech_s':
-                speech['s'] = float(v or 0)
-            cb(ev, v)
-        text = local.decode_local(path, owner_home=_home(), settings=cfg, max_seconds=600, progress=prog)
-        try:
-            self._learn(final, t1 - t0, time.monotonic() - t1, speech.get('s', self.audio_s(take)))
-        except Exception:
-            pass
-        return text
-
     def _decode(self, take):
-        """Decode one take with a hard per-take wall-clock cap.
-
-        The decode runs in its own thread and the turbo FIFO thread only join()s it for cap_seconds(take).
-        Honest limitation: Python cannot kill a thread, so a wedged decode keeps running (and keeps holding
-        the vendored single-slot SLOT) until it returns on its own, if ever. We cope with that by:
-          - giving up on THIS take ('timeout') and moving on with the queue;
-          - remembering the thread in self.stuck -> health() reports turbo 'wedged';
-          - while wedged, later takes wait only WEDGED_SLOT_TIMEOUT_S for the slot and then fail as 'busy'
-            (falling back to the Moonshine preview text when there is one) instead of 180 s each;
-          - the stuck thread releases the slot in its own finally, so if it ever finishes, turbo recovers.
-        """
+        """Decode one take: its engine first, then the fallbacks in take.route. Each attempt has the per-take cap.
+        A timeout is final (no fallback: the take already waited the whole cap) -> preview text, as before."""
         import tempfile
-        local = _local()
+        chain = take.route or []
+        if not chain:
+            raise RuntimeError('stt_unavailable')
         path, tmp = take.ext_path, None
         if path is None:
             path = str(_rt() / 'spool' / f'{take.id}.wav')
@@ -639,51 +1181,40 @@ class Turbo:
                 os.close(fd)
                 _write_wav(tmp, bytes(take.pcm))
                 path = tmp
-
-        def cleanup():
+        try:
+            err = None
+            for i, (name, model) in enumerate(chain):
+                if take.state == 'cancelled':
+                    return ''
+                if i:
+                    _log.warning('final pass %s: %s failed (%r); falling back to %s', take.id, chain[i - 1][0], err, name)
+                    now = time.monotonic()
+                    take.est_s = (now - (take.fin_at or now)) + self._est_for(take, name, model)
+                self.active = name
+                take.engine = name
+                try:
+                    return self.backend(name).run(take, path, model, self.cap_seconds(take))
+                except TimeoutError:
+                    raise
+                except Exception as ex:  # noqa: BLE001
+                    err = ex
+            raise err
+        finally:
             if tmp:
                 try:
                     os.unlink(tmp)
                 except OSError:
                     pass
 
-        wait = WEDGED_SLOT_TIMEOUT_S if self.wedged() else TURBO_SLOT_TIMEOUT_S
-        if not local.SLOT.acquire(timeout=wait):
-            cleanup()
-            raise RuntimeError('busy')
-        box = {}
-
-        def work():
-            # SLOT is a plain threading.Lock, so releasing it from this thread is legal.
-            try:
-                box['text'] = self._decode_locked(take, path)
-            except BaseException as ex:  # noqa: BLE001 - surfaced to the FIFO thread via box
-                box['err'] = ex
-            finally:
-                local.SLOT.release()
-                cleanup()
-
-        th = threading.Thread(target=work, daemon=True, name=f'better-voice-decode-{take.id}')
-        try:
-            th.start()
-        except Exception:
-            local.SLOT.release()
-            cleanup()
-            raise
-        th.join(self.cap_seconds(take))
-        if th.is_alive():
-            with self.lock:
-                self.stuck.append(th)
-            raise TimeoutError('timeout')
-        if 'err' in box:
-            raise box['err']
-        return box.get('text', '')
-
     def _run(self):
         while True:
             take = self.q.get()
             if take.state == 'cancelled':
                 continue
+            try:
+                take.route = self.route(take)
+            except Exception:
+                take.route = [('faster-whisper', take.model or 'large-v3-turbo')]
             try:
                 take.est_s = self.estimate(take)
             except Exception:
@@ -702,7 +1233,8 @@ class Turbo:
             except Exception as ex:
                 if take.state == 'cancelled':
                     continue
-                _log.warning('final transcription of take %s (model=%r) failed (%r); falling back to the live preview text', take.id, take.model, ex, exc_info=True)
+                _log.warning('final transcription of take %s (engine=%s model=%r) failed (%r); falling back to the live preview text',
+                             take.id, take.engine, take.model, ex, exc_info=True)
                 err = 'timeout' if isinstance(ex, TimeoutError) else (str(ex) or 'transcription_failed')
                 fallback = (take.moon or take.partial or '').strip()
                 if fallback and take.ext_path is None:
@@ -809,6 +1341,7 @@ class Engine:
                         raise RuntimeError('too_many_takes')
                 t = Take(self, tid, client_id=client_id, language=language, prompt=prompt)
                 self.takes[tid] = t
+                self.turbo.prewarm()  # load a subprocess final engine while the user is still talking
         return t
 
     def get(self, take_id):
@@ -845,8 +1378,13 @@ class Engine:
 
     def health(self):
         turbo = 'wedged' if self.turbo.wedged() else ('loaded' if self.turbo.ran else 'cold')
+        try:
+            chain = _final_chain()
+            final = chain[0][0] if chain else 'none'
+        except Exception:
+            final = 'unknown'
         return {'ok': True, 'version': VERSION, 'worker': self.pool.status(),
-                'turbo': turbo, 'queue': self.turbo.q.qsize()}
+                'turbo': turbo, 'queue': self.turbo.q.qsize(), 'final': final}
 
     # ---- housekeeping ----
     def _sweeper(self):
@@ -870,6 +1408,7 @@ class Engine:
 
     def shutdown(self):
         self.pool.shutdown()
+        self.turbo.shutdown()
 
 
 ENGINE = None
