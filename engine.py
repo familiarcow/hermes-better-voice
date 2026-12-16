@@ -56,6 +56,9 @@ EST_BASE_DEFAULT_S = 4.0              # first-guess seconds per 30 s Whisper win
 EST_LOAD_DEFAULT_S = 3.0              # first-guess cold model load
 EST_HIST = 24                         # warm decodes kept for the timing fit
 EST_RECENT = 50                       # predicted-vs-actual rows kept in eta.json
+EST_NO_SPEECH_S = 0.3                 # less speech than this (energy VAD): an engine with a VAD decodes ~nothing...
+EST_EMPTY_S = 0.05                    # ...in about this long
+EST_MIN_DECODE_S = 0.05               # a decode faster than this found no speech: not a timing sample
 WEDGED_SLOT_TIMEOUT_S = 2             # slot wait while an earlier decode is wedged (fail fast to 'busy')
 IDLE_UNLOAD_LOW_RAM_MIN = 10          # low-RAM Macs: stop an idle subprocess final worker after this many minutes
 IDLE_UNLOAD_RAM_GB = 16               # "low RAM" = this much or less
@@ -1251,6 +1254,20 @@ class Turbo:
     def _whisper(self, name):
         return bool(self._reg(name).get('whisper', True))
 
+    def _has_vad(self, name):
+        """The engine skips non-speech before decoding (faster-whisper's Silero VAD, unless stt.local.vad is false)."""
+        if not self._reg(name).get('vad'):
+            return False
+        loc = _stt_section().get('local')
+        return not (isinstance(loc, dict) and loc.get('vad') is False)
+
+    def _speech(self, take, name, a=0):
+        """Expected seconds the engine actually decodes from PCM byte offset a: for a VAD engine, the energy VAD's
+        padded speech length (0 = a silent take); otherwise None (the engine decodes all the audio)."""
+        if take.vad is None or not self._has_vad(name):
+            return None
+        return take.vad.speech_s(a)
+
     def _defaults(self, name):
         est = self._reg(name).get('est') or {}
         return est.get('window_s', EST_BASE_DEFAULT_S), est.get('load_s', EST_LOAD_DEFAULT_S)
@@ -1295,7 +1312,7 @@ class Turbo:
         for name, b in blocks.items():
             try:
                 st = self._st(name)
-                st['hist'] = [(float(a), float(s)) for a, s in b.get('hist', [])][-EST_HIST:]
+                st['hist'] = [(float(a), float(s)) for a, s in b.get('hist', []) if float(s) >= EST_MIN_DECODE_S][-EST_HIST:]
                 if isinstance(b.get('load_s'), (int, float)):
                     st['load_s'] = float(b['load_s'])
                 self._fit(name)
@@ -1368,7 +1385,7 @@ class Turbo:
         dwin, _ = self._defaults(name)
         rate = st['rate'] if st['rate'] is not None else self._rate0(name)
         win = st['base'] if st['base'] is not None else dwin
-        a = audio if speech is None else speech
+        a = audio if speech is None else (min(speech, audio) if audio else speech)
         return win * self._win(name, a) + rate * a
 
     def _cold(self, name, model, loading=None):
@@ -1384,15 +1401,21 @@ class Turbo:
         """Release cost of a take whose stretches were decoded while recording: only the tail (or ~0 if it is silent)."""
         tail = max(0, len(take.pcm) - take.committed)
         if tail < 0.2 * 32000 or take.vad.voiced_s(take.committed) < 0.1:
-            return 0.02
-        return self.decode_est(tail / 32000, backend=self.skey(name))
+            return 0.02            # silent tail: not decoded at all
+        sp = self._speech(take, name, take.committed)
+        if sp is not None and sp < EST_NO_SPEECH_S:
+            return EST_EMPTY_S
+        return self.decode_est(tail / 32000, sp, backend=self.skey(name))
 
     def _est_for(self, take, name, model, loading=None):
         """Decode estimate on (name, model), plus the cold load unless it is warm or (eta of a queue) an earlier take
         in `loading` already pays for that load."""
         if take.segs and take.stream:
             return self._tail_est(take, name) + self._cold(name, model, loading)
-        s = self.decode_est(self.audio_s(take), backend=name)
+        sp = self._speech(take, name)
+        if sp is not None and sp < EST_NO_SPEECH_S:
+            return EST_EMPTY_S + self._cold(name, model, loading)   # nothing for the VAD to pass on: ~instant
+        s = self.decode_est(self.audio_s(take), sp, backend=name)
         return s + self._cold(name, model, loading)
 
     def estimate(self, take, loading=None):
@@ -1411,9 +1434,11 @@ class Turbo:
             now = time.monotonic()
             el = now - (take.fin_at or now)
             if ev == 'speech_s':
-                st['win'] = self.windows(float(v or 0)) if whisper else 1
+                sp = float(v or 0)
+                st['win'] = self.windows(sp) if whisper else 1
                 st['t0'] = now
-                take.est_s = el + self.decode_est(0, float(v or 0), backend=name)
+                take.est_s = el + (EST_EMPTY_S if (sp < EST_NO_SPEECH_S and self._has_vad(name))
+                                   else self.decode_est(0, sp, backend=name))
                 return
             if ev == 'window':  # exact: v = [done, total] (subprocess Whisper workers)
                 done, total = (list(v) + [0, 0])[:2] if isinstance(v, (list, tuple)) else (0, 0)
@@ -1467,7 +1492,7 @@ class Turbo:
         st = self._st(name)
         if load_s > 0.4:
             st['load_s'] = self._ewma(st['load_s'], load_s)
-        if audio > 0.2:
+        if audio > 0.2 and dec_s >= EST_MIN_DECODE_S:  # (a ~0 s decode found no speech: it says nothing about speed)
             st['hist'] = (st['hist'] + [(round(audio, 3), round(dec_s, 3))])[-EST_HIST:]  # audio = speech after VAD
             self._fit(name)
 
@@ -1481,7 +1506,8 @@ class Turbo:
                       audio, pred, actual, (pred - actual) / actual * 100 if actual > 0 else 0, '' if ok else ' [failed]')
             if ok:
                 self.recent = (self.recent + [{'audio': round(audio, 2), 'predicted': round(pred, 2), 'actual': round(actual, 2),
-                                               'backend': take.engine, 'at': int(time.time())}])[-EST_RECENT:]
+                                               'backend': take.engine, 'mode': 'stream' if take.segs else 'whole',
+                                               'at': int(time.time())}])[-EST_RECENT:]
             self._save()
         except Exception:
             pass

@@ -70,6 +70,7 @@ FINAL = {
         'label': 'faster-whisper (CTranslate2), in the Hermes process',
         'in_process': True,           # runs in Hermes' own Python via vendor/local_stt.py; needs faster_whisper there
         'whisper': True,
+        'vad': True,                  # Silero VAD drops silence before decoding (stt.local.vad, on by default)
         'prompt': True,
         'languages': 'all',
         'models': {

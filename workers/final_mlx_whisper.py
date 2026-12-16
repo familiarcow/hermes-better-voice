@@ -33,7 +33,10 @@ try:
     import mlx.core as mx
     import numpy as np
     import mlx_whisper
-    import mlx_whisper.transcribe as _tr
+    import mlx_whisper.transcribe  # noqa: F401
+    # the package re-exports the transcribe *function* under the same name, so `import ... as` would bind the function:
+    # take the module itself, or the tqdm shim below never sees a window
+    _tr = sys.modules['mlx_whisper.transcribe']
     from mlx_whisper.transcribe import ModelHolder
     ModelHolder.get_model(MODEL, mx.float16)   # same cache transcribe() uses, so the load happens here, once
 except Exception as ex:  # noqa: BLE001

@@ -251,6 +251,7 @@ python tests/engines.py your.wav                        # routing, fallback, tim
 python tests/stream.py your.wav                         # transcribe while recording: cuts, tail-only release, fallbacks
 python tests/language.py                                # stt.language: setup reads/records it, every engine gets it
 python tests/idle.py your.wav                           # idle unload of the final worker + reload on record start
+python tests/eta.py your-30s.wav                        # progress estimate: per engine/mode, ~0 without speech, windows
 python tests/hardening.py your.wav
 ```
 
