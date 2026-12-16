@@ -48,6 +48,9 @@ TURBO_SLOT_TIMEOUT_S = 180
 TURBO_CAP_MIN_S = 120
 TURBO_CAP_MULT = 3
 TURBO_CAP_PAD_S = 60
+EST_RATE_DEFAULT = 0.15               # first-guess decode seconds per audio second (replaced by measurement)
+EST_BASE_DEFAULT_S = 0.4              # first-guess fixed per-take overhead
+EST_LOAD_DEFAULT_S = 3.0              # first-guess cold model load
 WEDGED_SLOT_TIMEOUT_S = 2             # slot wait while an earlier decode is wedged (fail fast to 'busy')
 
 
@@ -268,6 +271,8 @@ class Take:
         self.next_attach = 0.0
         self.created = self.last_io = time.monotonic()
         self.wall = time.time()
+        self.est_s = None                 # expected final-pass seconds, fixed when turbo picks the take up
+        self.fin_at = None
         self.done = threading.Event()
         self.lock = threading.RLock()
 
@@ -376,6 +381,11 @@ class Take:
                 d['error'] = self.error
         if self.state == 'queued':
             d['position'] = self.e.turbo.q.qsize()
+        if self.state in ('queued', 'finalizing'):
+            try:
+                d['eta_ms'] = int(self.e.turbo.eta(self) * 1000)
+            except Exception:
+                pass  # an estimate is cosmetic; never fail a status poll over it
         return d
 
 
@@ -387,6 +397,72 @@ class Turbo:
         self.lock = threading.Lock()
         self.ran = False
         self.stuck = []           # decode threads that blew their per-take cap and are still running
+        # Progress estimate, learned on this machine: decode seconds per audio second, plus model load time.
+        self.rate = None          # EWMA of decode_s / audio_s (None until the first decode)
+        self.base = None          # EWMA of fixed per-take overhead (decode_s - rate * audio_s, floored)
+        self.load_s = None        # EWMA of a cold model load
+        self.warm = set()         # final model names loaded in this process
+        self.cur = None           # take currently decoding
+
+    # ---- progress estimate (cosmetic: drives the desktop row's loading bar) ----
+    @staticmethod
+    def audio_s(take):
+        if take.ext_path is not None:
+            try:
+                return max(0, os.path.getsize(take.ext_path) - 44) / 32000
+            except OSError:
+                return 0.0
+        return len(take.pcm) / 32000
+
+    def _final_name(self, take):
+        try:
+            from hermes_cli.config import load_config_readonly
+            stt = (load_config_readonly() or {}).get('stt') or {}
+            mine = stt.get('better_voice') or stt.get('live_whisper') or {}
+            return take.model or mine.get('final_model') or 'large-v3-turbo'
+        except Exception:
+            return take.model or 'large-v3-turbo'
+
+    def estimate(self, take):
+        """Expected seconds for take's whole final pass (load if cold + decode)."""
+        rate = self.rate if self.rate is not None else EST_RATE_DEFAULT
+        base = self.base if self.base is not None else EST_BASE_DEFAULT_S
+        s = base + rate * self.audio_s(take)
+        if self._final_name(take) not in self.warm or not getattr(_local(), '_MODELS', None):
+            s += self.load_s if self.load_s is not None else EST_LOAD_DEFAULT_S
+        return s
+
+    def eta(self, take):
+        """Seconds until take should be done: what's left of the running decode + everything queued ahead + its own."""
+        now = time.monotonic()
+        if take.state == 'finalizing':
+            return max(0.0, (take.est_s or 0) - (now - (take.fin_at or now)))
+        left = 0.0
+        cur = self.cur
+        if cur is not None and cur is not take and cur.state == 'finalizing':
+            left += max(0.0, (cur.est_s or 0) - (now - (cur.fin_at or now)))
+        with self.q.mutex:
+            ahead = list(self.q.queue)
+        for t in ahead:
+            if t is take:
+                break
+            if t.state != 'cancelled':
+                left += self.estimate(t)
+        return left + self.estimate(take)
+
+    @staticmethod
+    def _ewma(old, new, a=0.35):
+        return new if old is None else old * (1 - a) + new * a
+
+    def _learn(self, final, load_s, dec_s, audio):
+        if load_s > 0.4:
+            self.load_s = self._ewma(self.load_s, load_s)
+        self.warm.add(final)
+        if audio >= 1.0:
+            base = self.base if self.base is not None else EST_BASE_DEFAULT_S
+            self.rate = max(0.01, self._ewma(self.rate, max(0.0, dec_s - base) / audio))
+        else:
+            self.base = max(0.05, self._ewma(self.base, dec_s))
 
     def put(self, take):
         with self.lock:
@@ -426,7 +502,15 @@ class Turbo:
         if cfg is None:
             raise RuntimeError('stt_unavailable')
         self.ran = True
-        return local.decode_local(path, owner_home=_home(), settings=cfg, max_seconds=600)
+        t0 = time.monotonic()
+        local.load_model(_home(), cfg)  # cached after the first call; timed separately so loads don't skew the rate
+        t1 = time.monotonic()
+        text = local.decode_local(path, owner_home=_home(), settings=cfg, max_seconds=600)
+        try:
+            self._learn(final, t1 - t0, time.monotonic() - t1, self.audio_s(take))
+        except Exception:
+            pass
+        return text
 
     def _decode(self, take):
         """Decode one take with a hard per-take wall-clock cap.
@@ -495,6 +579,12 @@ class Turbo:
             take = self.q.get()
             if take.state == 'cancelled':
                 continue
+            try:
+                take.est_s = self.estimate(take)
+            except Exception:
+                take.est_s = EST_BASE_DEFAULT_S
+            take.fin_at = time.monotonic()
+            self.cur = take
             take.state = 'finalizing'
             try:
                 text = self._decode(take)

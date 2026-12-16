@@ -14,7 +14,7 @@
  *  - ONE plugin recorder for every take: you can start a new take while earlier ones are still transcribing.
  *  - Streams 16 kHz audio to the gateway's better-voice backend (/api/plugins/better-voice): live words while you
  *    talk, accurate whisper-turbo text when you stop. Finished takes are inserted into the composer IN ORDER.
- *  - × on a "Transcribing" row cancels it (keeps the live preview text if any); stuck takes auto-cancel.
+ *  - × on a transcribing row (progress bar along its bottom) cancels it (keeps the live preview text if any); stuck takes auto-cancel.
  *  - Results that finished while the app was closed are offered via ⌘K → "Better Voice: restore recent dictations".
  *  - Only sends a message when you press Enter during a take, or with auto-send on. Replaces hold-to-talk +
  *    voice-hud (remove those; they would conflict).
@@ -252,6 +252,8 @@ export default {
         .lw-row{flex-wrap:wrap}
         .lw-txt{order:5;flex:1 1 100%;margin-top:.125rem}
       }
+      /* transcribing: a hairline along the row's bottom edge fills over the server's time estimate */
+      .lw-prog{position:absolute;left:0;right:0;bottom:0;height:2px;transform-origin:left center;transform:scaleX(0);opacity:.85;pointer-events:none;will-change:transform}
       .lw-tag{border-radius:9999px;padding:0 .4rem;font-size:.625rem;line-height:1rem;font-weight:600;background:color-mix(in srgb,currentColor 14%,transparent)}
     `
     document.head.appendChild(style)
@@ -705,8 +707,9 @@ export default {
           }
           if (t.stopped && t.sent >= t.n * 2) {
             if (t.state !== 'processing') return
-            await api(`/takes/${t.id}/end`, { method: 'POST', body: { total_bytes: t.n * 2 } })
+            const er = await api(`/takes/${t.id}/end`, { method: 'POST', body: { total_bytes: t.n * 2 } })
             if (t.aborted) return dropRemote(t)
+            setEta(t, er?.eta_ms)
             return poll(t)
           }
           if (!t.stopped) await sleep(SEND_EVERY_MS)
@@ -829,6 +832,44 @@ export default {
       return Date.now() - t.stopAt > limit
     }
 
+    // ── transcribing progress: the server says how long the final pass should take (learned on its machine);
+    // the row's bottom hairline fills linearly over that, then eases toward 98% if it runs long. Never goes back.
+    const setEta = (t, ms) => {
+      if (typeof ms !== 'number' || !isFinite(ms) || ms < 0) return
+      const now = Date.now()
+      if (!t.etaStart || t.etaStart < (t.stopAt || 0)) {
+        t.etaStart = t.stopAt || now // first estimate, or a retry/undo restarted the take
+        t.etaEnd = 0
+        t.prog = 0
+      }
+      if (ms === 0 && t.etaEnd) return // server's estimate ran out: keep the old end so the bar eases instead of jumping
+      t.etaEnd = now + ms
+      startProg()
+    }
+    const progOf = t => {
+      if (!t.etaEnd) return t.prog || 0
+      const span = Math.max(300, t.etaEnd - t.etaStart)
+      const lin = (Date.now() - t.etaStart) / span
+      const p = lin < 0.85 ? lin : 0.85 + 0.13 * (1 - Math.exp(-(lin - 0.85) * 3))
+      return Math.max(t.prog || 0, Math.min(0.98, p))
+    }
+    let progRaf = 0
+    const startProg = () => {
+      if (progRaf || disposed) return
+      const frame = () => {
+        progRaf = 0
+        if (disposed) return
+        const live = S.takes.filter(t => t.state === 'processing' && t.etaEnd)
+        for (const t of live) {
+          t.prog = progOf(t)
+          const el = document.querySelector(`[data-lw-prog="${t.id}"]`)
+          if (el) el.style.transform = `scaleX(${t.prog.toFixed(4)})`
+        }
+        if (live.length) progRaf = requestAnimationFrame(frame)
+      }
+      progRaf = requestAnimationFrame(frame)
+    }
+
     const poll = async t => {
       let fails = 0
       while (!disposed && !t.aborted) {
@@ -841,6 +882,7 @@ export default {
           fails = 0
           t.failSince = 0
           if (r?.partial) t.partial = r.partial
+          setEta(t, r?.eta_ms)
           if (r?.state === 'done') {
             t.text = String(r.text || '').trim()
             t.state = t.text ? 'ready' : 'empty'
@@ -1747,7 +1789,16 @@ export default {
                 role: 'status',
                 'aria-live': 'polite',
                 className: 'lw-row flex items-start gap-2 rounded-xl border border-border/55 bg-muted/55 px-3 py-2 text-xs text-muted-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.35)] backdrop-blur-sm',
+                style: { position: 'relative', overflow: 'hidden' },
                 children: [
+                  rec
+                    ? null
+                    : jsx('span', {
+                        key: 'b',
+                        className: 'lw-prog bg-primary',
+                        'data-lw-prog': t.id,
+                        style: { transform: `scaleX(${t.prog || 0})` }
+                      }),
                   jsx('div', {
                     key: 'i',
                     className: 'flex size-5 shrink-0 items-center justify-center rounded-full' + (rec ? ' lw-ic' : ' bg-primary/15 text-primary'),
@@ -1764,7 +1815,6 @@ export default {
                     className: 'lw-meta',
                     children: [
                   sendTag(t),
-                  rec ? null : jsx('span', { key: 'p', className: 'lw-dots mt-0.5 shrink-0 font-medium', children: 'Transcribing' }),
                   rec
                     ? null
                     : jsx('button', {
@@ -2020,7 +2070,7 @@ export default {
           jsx(ToggleRow, {
             key: 'preview',
             label: 'Live preview',
-            description: 'Show words in the dictation row while you speak; off shows only the timer and "Transcribing".',
+            description: 'Show words in the dictation row while you speak; off shows only the timer, then a progress bar.',
             checked: p.livePreview,
             onChange: on => update({ livePreview: on })
           }),
