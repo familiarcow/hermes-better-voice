@@ -24,13 +24,15 @@ const check = (name, cond, extra = '') => {
 const helper = (version, token_ok) => ({ version, holding: false, token_ok })
 const cases = [
   // name, info, seen, expected action, auto-open?, attn?
-  ['split, helper missing', { mode: 'none', helper: null, local: false }, false, 'setup', true, true],
-  ['split, helper seen before but silent', { mode: 'none', helper: null, local: false }, true, 'repair', false, true],
-  ['split, wrong key', { mode: 'none', helper: helper('1.0', false), local: false }, false, 'repair', false, true],
-  ['helper connected', { mode: 'helper', helper: helper('1.0', true), local: false }, true, 'remove', false, false],
-  ['helper outdated', { mode: 'helper', helper: helper('0.9', true), local: false }, true, 'update', false, true],
-  ['same computer', { mode: 'gateway', helper: null, local: true, gateway: { supported: true } }, false, null, false, false],
-  ['same computer, gateway not restarted', { mode: 'none', helper: null, local: true, gateway: null }, false, null, false, false]
+  ['split, helper missing', { mode: 'none', helper: null, local: false, where: 'remote' }, false, 'setup', true, true],
+  ['split, helper seen before but silent', { mode: 'none', helper: null, local: false, where: 'remote' }, true, 'repair', false, true],
+  ['split, wrong key', { mode: 'none', helper: helper('1.0', false), local: false, where: 'remote' }, false, 'repair', false, true],
+  ['helper connected', { mode: 'helper', helper: helper('1.0', true), local: false, where: 'remote' }, true, 'remove', false, false],
+  ['helper outdated', { mode: 'helper', helper: helper('0.9', true), local: false, where: 'remote' }, true, 'update', false, true],
+  ['same computer', { mode: 'gateway', helper: null, local: true, where: 'local', gateway: { supported: true } }, false, null, false, false],
+  ['same computer, gateway not restarted', { mode: 'none', helper: null, local: true, where: 'local', gateway: null }, false, null, false, false],
+  // location unknown: the helper row is hidden, so flipping the toggle must never open a setup chat
+  ['unknown location, helper missing', { mode: 'none', helper: null, local: false, where: 'unknown' }, false, 'setup', false, true]
 ]
 for (const [name, info, seen, action, auto, attn] of cases) {
   const st = duckStateFor(info, seen)
@@ -44,7 +46,8 @@ check('setup hint text', duckStateFor({ mode: 'none', helper: null }, false).hin
 // the toggle wiring: auto-open lives in the toggle's onChange path only, never in DuckStatus's mount/poll
 const full = readFileSync(join(root, 'desktop', 'plugin.js'), 'utf8')
 check('toggle calls onDuckToggle', /onChange: on => onDuckToggle\(on\)/.test(full))
-const status = full.slice(full.indexOf('function DuckStatus()'), full.indexOf('function DuckLevel()'))
+const status = full.slice(full.indexOf('function DuckAudioRow()'), full.indexOf('function DuckLevel()'))
+check('found the DuckAudioRow/DuckStatus source', status.length > 500)
 check('DuckStatus never auto-opens', !/autoSetupWanted|openSetupChat\('setup'\)/.test(status))
 check('onDuckToggle only opens setup', /autoSetupWanted\(info, storageFlag\('duckHelperSeen'\)\)\) await openSetupChat\('setup'\)/.test(full))
 
