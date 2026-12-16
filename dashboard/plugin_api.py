@@ -26,7 +26,19 @@ def _engine():
     return m.get()
 
 
+def _duck_mod():
+    m = sys.modules.get('_better_voice_duck')
+    if m is None:
+        path = Path(__file__).resolve().with_name('duck.py')
+        spec = importlib.util.spec_from_file_location('_better_voice_duck', path)
+        m = importlib.util.module_from_spec(spec)
+        sys.modules['_better_voice_duck'] = m
+        spec.loader.exec_module(m)
+    return m
+
+
 router = APIRouter()
+_duck_mod().recover_in_background()  # a restarted gateway puts back a volume its previous process left lowered
 
 
 def _bad(code, status=400, **extra):
@@ -182,6 +194,51 @@ async def recover(request: Request, take_id: str = '', client_id: str = ''):
     t.pcm = bytearray(pcm)
     await asyncio.to_thread(t.end)
     return t.info()
+
+
+# ── lower other audio while dictating (single-computer mode; see duck.py) ──
+def _duck_unsupported():
+    m = _duck_mod()
+    return None if m.supported() else _bad('unsupported', 501, platform=sys.platform)
+
+
+@router.get('/duck/status')
+async def duck_status():
+    m = _duck_mod()
+    return m.get().status() if m.supported() else {'version': m.VERSION, 'supported': False, 'platform': sys.platform,
+                                                    'holding': False, 'last': ''}
+
+
+@router.post('/duck/hold')
+async def duck_hold(request: Request):
+    bad = _duck_unsupported()
+    if bad:
+        return bad
+    b = await _json(request)
+    level, lease = b.get('level'), b.get('lease_ms', 3000)
+    if not isinstance(level, (int, float)) or isinstance(level, bool) or not 0 <= level <= 100:
+        return _bad('bad_level')
+    if not isinstance(lease, (int, float)) or isinstance(lease, bool):
+        return _bad('bad_lease')
+    owner = b.get('owner') if _safe_id(b.get('owner')) else ''
+    m = _duck_mod()
+    try:
+        return await asyncio.to_thread(m.get().hold, level, lease, owner)
+    except Exception as ex:
+        return _bad('volume_failed', 500, detail=str(ex)[:200])
+
+
+@router.post('/duck/release')
+async def duck_release(request: Request):
+    bad = _duck_unsupported()
+    if bad:
+        return bad
+    b = await _json(request)
+    owner = b.get('owner') if _safe_id(b.get('owner')) else ''
+    try:
+        return await asyncio.to_thread(_duck_mod().get().release, owner)
+    except Exception as ex:
+        return _bad('volume_failed', 500, detail=str(ex)[:200])
 
 
 @router.get('/takes')
