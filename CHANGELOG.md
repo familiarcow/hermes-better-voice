@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased (engine follow-ups)
+- **Transcribe while recording (off by default):** `stt.better_voice.transcribe_while_recording true` decodes finished stretches of a take (cut at pauses of 0.6 s or more, or at a quiet point after about 24 s) with the final engine while you talk, so only the tail is left at release. Works with `mlx-whisper` and `faster-whisper`; any failure falls back to one whole pass.
+
 ## Unreleased (lower-audio)
 - **Lower other audio while dictating (macOS, off by default):** other sound drops to a level you choose (0–50% *of the current volume*, 25% by default, never louder) just after the start beep, and comes back just before the stop beep. Esc, cancel and a lost microphone restore it too. A 3-second lease renewed every second, a crash-restore state file and "your own volume change wins" keep it from getting stuck low.
 - **Same computer:** the plugin's own gateway routes (`/duck/hold`, `/duck/release`, `/duck/status`) set the volume with `osascript`; nothing to install.

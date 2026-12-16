@@ -60,6 +60,118 @@ WEDGED_SLOT_TIMEOUT_S = 2             # slot wait while an earlier decode is wed
 FINAL_START_TIMEOUT_S = 120.0         # subprocess final worker: import + model load + warm-up decode (first-ever Metal compile ~3 s)
 
 
+# Transcribe while recording (stt.better_voice.transcribe_while_recording): cut the take at pauses and decode the finished
+# stretches with the final engine while the user is still talking, so only the tail is left at release.
+SEG_FRAME = 320                       # 20 ms energy-VAD frames (16 kHz)
+SEG_PAUSE_S = 0.6                     # a pause this long ends a stretch...
+SEG_MIN_S = 6.0                       # ...once the stretch is at least this long (short stretches lose Whisper context)
+SEG_MAX_S = 24.0                      # no pause by now: force a cut at the quietest 200 ms after SEG_FORCE_FROM_S
+SEG_FORCE_FROM_S = 14.0
+SEG_MIN_VOICED_S = 1.0                # a stretch needs this much voiced audio to be worth a decode of its own
+STREAM_DEFAULT = False                # default of transcribe_while_recording (see RESULT/README for the measurements)
+
+
+class Segmenter:
+    """Energy VAD over 20 ms frames with an adaptive noise floor. feed() returns the finished stretches (start, end, forced)
+    as BYTE offsets into the s16le PCM (ended by a pause, or forced at a quiet point when there is no pause). Pure Python (no numpy:
+    it runs in the Hermes process on every audio chunk, ~1 ms per second of audio)."""
+
+    def __init__(self):
+        import array
+        self._array = array.array
+        self.rest = b''
+        self.db = array.array('f')
+        self.voiced = bytearray()
+        self.floor = None
+        self.start = 0            # first frame of the stretch still open
+        self.sil = 0              # current run of silent frames
+
+    def _frame_db(self, fr):
+        a = self._array('h')
+        a.frombytes(fr)
+        if a.itemsize != 2:
+            return -90.0
+        import math
+        e = sum(x * x for x in a) / len(a)
+        return 10 * math.log10(e / (32768.0 ** 2)) if e > 0 else -90.0
+
+    def _push(self, d):
+        f = self.floor
+        if f is None:
+            f = d
+        elif d < f:
+            f = f * 0.6 + d * 0.4         # drop fast into pauses
+        else:
+            f += 0.005                    # rise slowly (0.25 dB/s) so long speech isn't mistaken for noise
+        self.floor = f
+        v = d > max(f + 10.0, -62.0)
+        self.db.append(d)
+        self.voiced.append(1 if v else 0)
+        self.sil = 0 if v else self.sil + 1
+
+    def voiced_s(self, a=0, b=None):
+        """Seconds of voiced frames in PCM bytes [a, b)."""
+        fa, fb = a // (2 * SEG_FRAME), (len(self.voiced) if b is None else b // (2 * SEG_FRAME))
+        return sum(self.voiced[fa:fb]) * SEG_FRAME / 16000
+
+    def speech_s(self, a=0, b=None):
+        """Rough length after a Silero-style VAD (voiced frames padded 400 ms each side, merged): what faster-whisper
+        actually decodes. ~0 for a silent take."""
+        fa, fb = a // (2 * SEG_FRAME), (len(self.voiced) if b is None else b // (2 * SEG_FRAME))
+        pad, n, cov = 20, 0, fa
+        for i in range(fa, min(fb, len(self.voiced))):
+            if self.voiced[i]:
+                lo, hi = max(cov, i - pad, fa), min(i + pad + 1, fb)
+                if hi > lo:
+                    n += hi - lo
+                    cov = hi
+        return n * SEG_FRAME / 16000
+
+    def feed(self, chunk):
+        buf = self.rest + bytes(chunk)
+        n = len(buf) // (2 * SEG_FRAME) * (2 * SEG_FRAME)
+        self.rest = buf[n:]
+        cuts = []
+        fps = 16000 // SEG_FRAME
+        for off in range(0, n, 2 * SEG_FRAME):
+            self._push(self._frame_db(buf[off:off + 2 * SEG_FRAME]))
+            i = len(self.db)                      # frames so far
+            length = i - self.start
+            if length < SEG_MIN_S * fps:
+                continue
+            cut, forced = None, False
+            if self.sil >= SEG_PAUSE_S * fps:
+                cut = i - self.sil // 2           # middle of the pause so far: no word is split
+            elif length >= SEG_MAX_S * fps:
+                forced = True
+                lo, w = self.start + int(SEG_FORCE_FROM_S * fps), 10
+                best, cut = None, i - w // 2
+                for j in range(lo, i - w):
+                    m = sum(self.db[j:j + w])
+                    if best is None or m < best:
+                        best, cut = m, j + w // 2
+            if cut is None:
+                continue
+            # (a stretch with too little voice just keeps growing: nothing is ever skipped or dropped)
+            if sum(self.voiced[self.start:cut]) >= SEG_MIN_VOICED_S * fps:
+                cuts.append((self.start * 2 * SEG_FRAME, cut * 2 * SEG_FRAME, forced))
+                self.start = cut
+        return cuts
+
+
+def _join(a, b, forced=False):
+    """Join two consecutive stretches' text with one space. After a forced cut (no pause, so possibly inside a word)
+    a word echoed on both sides of the seam is kept once."""
+    a, b = (a or '').strip(), (b or '').strip()
+    if not a or not b:
+        return a or b
+    wa, wb = a.split(), b.split()
+    norm = lambda w: ''.join(ch for ch in w.lower() if ch.isalnum())
+    if forced and norm(wa[-1]) and norm(wa[-1]) == norm(wb[0]):
+        b = ' '.join(wb[1:])
+    return (a + ' ' + b).strip()
+
+
 def _home():
     from hermes_constants import get_hermes_home
     return Path(get_hermes_home()).resolve()
@@ -248,6 +360,20 @@ def _final_chain(model=None, prompt=None, language=None):
     if primary and primary[0] != 'faster-whisper' and _fw_available():
         chain.append(('faster-whisper', fw_model(want)))
     return chain
+
+
+def _cfg_bool(s, key, default):
+    v = s.get(key)
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str) and v.strip().lower() in ('true', 'false', 'on', 'off', 'yes', 'no', '1', '0'):
+        return v.strip().lower() in ('true', 'on', 'yes', '1')
+    return default
+
+
+def _streaming_enabled():
+    """stt.better_voice.transcribe_while_recording (default STREAM_DEFAULT)."""
+    return _cfg_bool(_bv_cfg(), 'transcribe_while_recording', STREAM_DEFAULT)
 
 
 def _stt_section():
@@ -470,6 +596,11 @@ class Take:
         self.fin_at = None
         self.done = threading.Event()
         self.lock = threading.RLock()
+        # energy VAD over the take (always: it also drives the ETA), and transcribe-while-recording state
+        self.vad = Segmenter() if ext_path is None else None
+        self.stream = False               # set by Engine.create() from stt.better_voice.transcribe_while_recording
+        self.segs = []                    # Seg jobs cut so far (decoded on the turbo FIFO while recording)
+        self.committed = 0                # PCM byte offset where the undecoded tail starts
 
     # ---- recording ----
     def have(self):
@@ -480,7 +611,18 @@ class Take:
             if self.state != 'recording':
                 return
             self.last_io = time.monotonic()
-            self.pcm += chunk[: max(0, MAX_TAKE_BYTES - len(self.pcm))]
+            room = chunk[: max(0, MAX_TAKE_BYTES - len(self.pcm))]
+            self.pcm += room
+            if self.vad is not None and room:
+                try:
+                    for a, b, forced in self.vad.feed(room):
+                        if self.stream:
+                            seg = Seg(self, a, b, forced)
+                            self.segs.append(seg)
+                            self.committed = b
+                            self.e.turbo.put(seg)
+                except Exception:
+                    self.stream = False   # VAD trouble: this take gets a normal full pass
             w = self.worker
             if w is not None and self.live:
                 try:
@@ -577,7 +719,7 @@ class Take:
             if self.error:
                 d['error'] = self.error
         if self.state == 'queued':
-            d['position'] = self.e.turbo.q.qsize()
+            d['position'] = self.e.turbo.position(self)
         if self.state in ('queued', 'finalizing'):
             try:
                 d['eta_ms'] = int(self.e.turbo.eta(self) * 1000)
@@ -586,11 +728,25 @@ class Take:
         return d
 
 
+class Seg:
+    """One finished stretch of a still-recording take, decoded on the turbo FIFO (transcribe while recording)."""
+
+    def __init__(self, take, a, b, forced):
+        self.take, self.a, self.b, self.forced = take, a, b, forced
+        self.text = None          # None = not decoded (yet, or failed)
+        self.route = None         # (backend, model) that decoded it
+
+    @property
+    def audio_s(self):
+        return (self.b - self.a) / 32000
+
+
 class FinalBackend:
     """One final-pass engine. run() is called on the turbo FIFO thread, one take at a time, and returns the text.
 
-    run(take, path, model, settings, cap) must: honour the per-take wall-clock cap (raise TimeoutError('timeout')),
-    report progress through turbo._progress(take, name) where it can, and call turbo._learn() with its timings.
+    run(take, path, model, cap, job=None) must: honour the wall-clock cap (raise TimeoutError('timeout')), report
+    progress through turbo._progress(take, key) where it can (unless job['quiet']), and call turbo._learn(key, ...)
+    with its timings. job (transcribe while recording): {'key': timing-model key, 'quiet': no progress events}.
     """
     name = ''
     whisper = True            # decodes in 30 s windows (drives the ETA model)
@@ -638,21 +794,16 @@ class InProcessFasterWhisper(FinalBackend):
             self.stuck = [t for t in self.stuck if t.is_alive()]
             return bool(self.stuck)
 
-    def _locked(self, take, path, model):
-        from hermes_cli.config import load_config_readonly
+    def _locked(self, take, path, model, job):
         local = _local()
-        root = copy.deepcopy(load_config_readonly())
-        root.setdefault('stt', {})['provider'] = 'local'
-        cfg = local.settings(root, model=model, language=take.language, prompt=take.prompt,
-                             prompt_present=isinstance(take.prompt, str))
-        if cfg is None:
-            raise RuntimeError('stt_unavailable')
+        cfg = self.t.settings_for(take, model=model)
         self.t.ran = True
         t0 = time.monotonic()
         local.load_model(_home(), cfg)  # cached after the first call; timed separately so loads don't skew the rate
         t1 = time.monotonic()
         speech = {}
-        cb = self.t._progress(take, self.name)
+        key = job.get('key') or self.name
+        cb = (lambda ev, v: None) if job.get('quiet') else self.t._progress(take, key)
 
         def prog(ev, v):
             if ev == 'speech_s':
@@ -661,12 +812,14 @@ class InProcessFasterWhisper(FinalBackend):
         text = local.decode_local(path, owner_home=_home(), settings=cfg, max_seconds=600, progress=prog)
         self.warm.add(model)
         try:
-            self.t._learn(self.name, t1 - t0, time.monotonic() - t1, speech.get('s', self.t.audio_s(take)))
+            self.t._learn(self.name, t1 - t0, 0.0, 0.0)
+            self.t._learn(key, 0.0, time.monotonic() - t1, speech.get('s', job.get('audio_s', self.t.audio_s(take))))
         except Exception:
             pass
         return text
 
-    def run(self, take, path, model, cap):
+    def run(self, take, path, model, cap, job=None):
+        job = job or {}
         local = _local()
         wait = WEDGED_SLOT_TIMEOUT_S if self.wedged() else TURBO_SLOT_TIMEOUT_S
         if not local.SLOT.acquire(timeout=wait):
@@ -676,7 +829,7 @@ class InProcessFasterWhisper(FinalBackend):
         def work():
             # SLOT is a plain threading.Lock, so releasing it from this thread is legal.
             try:
-                box['text'] = self._locked(take, path, model)
+                box['text'] = self._locked(take, path, model, job)
             except BaseException as ex:  # noqa: BLE001 - surfaced to the FIFO thread via box
                 box['err'] = ex
             finally:
@@ -734,6 +887,8 @@ class SubprocessFinal(FinalBackend):
         self.tail = []
         self.lock = threading.Lock()      # spawn/kill
         self.prewarming = False
+        self.busy = 0                     # takes / stretches inside run() (idle unload never kills a busy worker)
+        self.last_used = time.monotonic()
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
@@ -794,6 +949,7 @@ class SubprocessFinal(FinalBackend):
                 self._kill_proc(proc)
                 raise RuntimeError(f'{self.name} worker failed to start: {msg.get("msg") or (self.tail[-1] if self.tail else "exited")}')
         self.proc, self.q, self.model = proc, q, model
+        self.last_used = time.monotonic()
         dt = time.monotonic() - t0
         _log.info('%s worker ready (%s) in %.2fs', self.name, model, dt)
         try:
@@ -860,7 +1016,17 @@ class SubprocessFinal(FinalBackend):
         _write_wav(tmp, (np.clip(audio, -1.0, 1.0) * 32767).astype('<i2').tobytes())
         return tmp, tmp
 
-    def run(self, take, path, model, cap):
+    def run(self, take, path, model, cap, job=None):
+        with self.lock:
+            self.busy += 1
+        try:
+            return self._run(take, path, model, cap, job or {})
+        finally:
+            with self.lock:
+                self.busy -= 1
+                self.last_used = time.monotonic()
+
+    def _run(self, take, path, model, cap, job):
         deadline = time.monotonic() + cap
         wav, tmp = self._wav_for(take, path)
         try:
@@ -881,7 +1047,8 @@ class SubprocessFinal(FinalBackend):
             except Exception as ex:
                 self.kill()
                 raise RuntimeError(f'{self.name} worker write failed: {ex!r}')
-            cb = self.t._progress(take, self.name)
+            key = job.get('key') or self.name
+            cb = (lambda ev, v: None) if job.get('quiet') else self.t._progress(take, key)
             while True:
                 left = deadline - time.monotonic()
                 if left <= 0:
@@ -907,7 +1074,7 @@ class SubprocessFinal(FinalBackend):
                     dec = time.monotonic() - t1
                     speech = msg.get('speech_s')
                     try:
-                        self.t._learn(self.name, 0.0, dec, float(speech) if speech is not None else self.t.audio_s(take))
+                        self.t._learn(key, 0.0, dec, float(speech) if speech is not None else job.get('audio_s', self.t.audio_s(take)))
                     except Exception:
                         pass
                     return msg.get('text') or ''
@@ -940,6 +1107,7 @@ class Turbo:
         self.tm = {}
         self.active = None        # backend of the running / most recent final pass
         self.cur = None           # take currently decoding
+        self.cur_seg = None       # (Seg, started, estimate) of the stretch currently decoding
         self.recent = []          # recent takes {audio, predicted, actual, backend} for accuracy checks (eta.json)
         self._restore()
 
@@ -954,12 +1122,12 @@ class Turbo:
     def route(self, take):
         return _final_chain(take.model, take.prompt, take.language)
 
-    def settings_for(self, take):
+    def settings_for(self, take, model='large-v3-turbo'):
         """language / prompt / thresholds for a take, validated by the vendored settings() (same rules for every engine)."""
         from hermes_cli.config import load_config_readonly
         root = copy.deepcopy(load_config_readonly())
         root.setdefault('stt', {})['provider'] = 'local'
-        cfg = _local().settings(root, model='large-v3-turbo', language=take.language, prompt=take.prompt,
+        cfg = _local().settings(root, model=model, language=take.language, prompt=take.prompt,
                                 prompt_present=isinstance(take.prompt, str))
         if cfg is None:
             raise RuntimeError('stt_unavailable')
@@ -1000,18 +1168,21 @@ class Turbo:
             st = self.tm[name] = {'hist': [], 'rate': None, 'base': None, 'load_s': None}
         return st
 
+    @staticmethod
+    def _reg(name):
+        """Registry entry for a timing key ('mlx-whisper' or 'mlx-whisper+stream')."""
+        return _backends().FINAL.get((name or '').split('+')[0]) or {}
+
     def _whisper(self, name):
-        e = _backends().FINAL.get(name) or {}
-        return bool(e.get('whisper', True))
+        return bool(self._reg(name).get('whisper', True))
 
     def _defaults(self, name):
-        e = _backends().FINAL.get(name) or {}
-        est = e.get('est') or {}
+        est = self._reg(name).get('est') or {}
         return est.get('window_s', EST_BASE_DEFAULT_S), est.get('load_s', EST_LOAD_DEFAULT_S)
 
     def _rate0(self, name):
         """First-guess extra seconds per speech second (before the fit has enough spread to measure it)."""
-        e = _backends().FINAL.get(name) or {}
+        e = self._reg(name)
         return (e.get('est') or {}).get('rate', EST_RATE_DEFAULT if self._whisper(name) else 0.0)
 
     # legacy single-backend views (tests and logs read these): the active backend's fit
@@ -1117,22 +1288,37 @@ class Turbo:
     def decode_est(self, audio, speech=None, backend=None):
         name = backend or self.active or 'faster-whisper'
         st = self._st(name)
+        if st['base'] is None and '+' in name:
+            st = self._st(name.split('+')[0])   # no stretch decodes measured yet: the engine's whole-take fit
         dwin, _ = self._defaults(name)
         rate = st['rate'] if st['rate'] is not None else self._rate0(name)
         win = st['base'] if st['base'] is not None else dwin
         a = audio if speech is None else speech
         return win * self._win(name, a) + rate * a
 
+    def _cold(self, name, model, loading=None):
+        """The cold-load cost of (name, model) unless it is warm or (eta of a queue) an earlier job in `loading` pays it."""
+        if self.backend(name).is_warm(model) or (loading is not None and (name, model) in loading):
+            return 0.0
+        if loading is not None:
+            loading.add((name, model))
+        st = self._st(name)
+        return st['load_s'] if st['load_s'] is not None else self._defaults(name)[1]
+
+    def _tail_est(self, take, name):
+        """Release cost of a take whose stretches were decoded while recording: only the tail (or ~0 if it is silent)."""
+        tail = max(0, len(take.pcm) - take.committed)
+        if tail < 0.2 * 32000 or take.vad.voiced_s(take.committed) < 0.1:
+            return 0.02
+        return self.decode_est(tail / 32000, backend=self.skey(name))
+
     def _est_for(self, take, name, model, loading=None):
         """Decode estimate on (name, model), plus the cold load unless it is warm or (eta of a queue) an earlier take
         in `loading` already pays for that load."""
+        if take.segs and take.stream:
+            return self._tail_est(take, name) + self._cold(name, model, loading)
         s = self.decode_est(self.audio_s(take), backend=name)
-        if not self.backend(name).is_warm(model) and (loading is None or (name, model) not in loading):
-            st = self._st(name)
-            s += st['load_s'] if st['load_s'] is not None else self._defaults(name)[1]
-            if loading is not None:
-                loading.add((name, model))
-        return s
+        return s + self._cold(name, model, loading)
 
     def estimate(self, take, loading=None):
         """Expected seconds for take's whole final pass (load if cold + decode) on the engine it will use."""
@@ -1181,12 +1367,20 @@ class Turbo:
         if cur is not None and cur is not take and cur.state == 'finalizing':
             left += max(0.0, (cur.est_s or 0) - (now - (cur.fin_at or now)))
             loading.update((cur.route or [])[:1])
+        cs = self.cur_seg
+        if cs is not None:
+            left += max(0.0, cs[2] - (now - cs[1]))
         with self.q.mutex:
             ahead = list(self.q.queue)
         for t in ahead:
             if t is take:
                 break
-            if t.state != 'cancelled':
+            if isinstance(t, Seg):
+                if t.take.state != 'cancelled' and t.take.stream:
+                    chain = getattr(t.take, 'route', None) or self.route(t.take)
+                    if chain:
+                        left += self.decode_est(t.audio_s, backend=self.skey(chain[0][0])) + self._cold(*chain[0], loading)
+            elif t.state != 'cancelled':
                 left += self.estimate(t, loading)
         return left + self.estimate(take, loading)
 
@@ -1217,6 +1411,17 @@ class Turbo:
         except Exception:
             pass
 
+    def position(self, take):
+        """Takes (not stretches) queued ahead of take."""
+        with self.q.mutex:
+            ahead = list(self.q.queue)
+        n = 0
+        for t in ahead:
+            if t is take:
+                break
+            n += isinstance(t, Take) and t.state != 'cancelled'
+        return n
+
     def put(self, take):
         with self.lock:
             if self.t is None or not self.t.is_alive():
@@ -1245,6 +1450,20 @@ class Turbo:
         chain = take.route or []
         if not chain:
             raise RuntimeError('stt_unavailable')
+        if take.segs:
+            if take.stream and all(sg.text is not None and sg.route == chain[0] for sg in take.segs):
+                try:
+                    return self._finish_stream(take, *chain[0])
+                except TimeoutError:
+                    raise
+                except Exception as ex:  # noqa: BLE001
+                    _log.warning('final pass %s: tail on %s failed (%r); decoding the whole take instead', take.id, chain[0][0], ex)
+                    chain = chain[1:] or chain
+            else:
+                _log.info('final pass %s: a stretch was not decoded on %s; decoding the whole take', take.id, chain[0][0])
+            take.segs = []            # the ETA (and anything else) now treats it as a whole-take pass
+            now = time.monotonic()
+            take.est_s = (now - (take.fin_at or now)) + self._est_for(take, *chain[0])
         path, tmp = take.ext_path, None
         if path is None:
             path = str(_rt() / 'spool' / f'{take.id}.wav')
@@ -1278,9 +1497,75 @@ class Turbo:
                 except OSError:
                     pass
 
+    # ---- transcribe while recording ----
+    @staticmethod
+    def skey(name):
+        """Timing-model key for stretch / tail decodes (their own fit: short, one window each)."""
+        return f'{name}+stream'
+
+    def _decode_pcm(self, take, pcm, name, model, job):
+        import tempfile
+        fd, tmp = tempfile.mkstemp(suffix='.wav')
+        os.close(fd)
+        try:
+            os.chmod(tmp, 0o600)
+            _write_wav(tmp, pcm)
+            secs = len(pcm) / 32000
+            cap = max(TURBO_CAP_MIN_S, TURBO_CAP_MULT * secs + TURBO_CAP_PAD_S)
+            return self.backend(name).run(take, tmp, model, cap, dict(job, audio_s=secs))
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+    def _run_seg(self, seg):
+        """Decode one finished stretch while its take is still recording (or queued behind it)."""
+        take = seg.take
+        if take.state == 'cancelled' or not take.stream:
+            return
+        try:
+            chain = self.route(take)
+            if not chain:
+                raise RuntimeError('stt_unavailable')
+            self._retire(chain)
+            name, model = chain[0]
+            with take.lock:
+                pcm = bytes(take.pcm[seg.a:seg.b])
+            self.active = name
+            self.cur_seg = (seg, time.monotonic(), self.decode_est(seg.audio_s, backend=self.skey(name)) + self._cold(name, model))
+            text = self._decode_pcm(take, pcm, name, model, {'key': self.skey(name), 'quiet': True})
+            seg.text, seg.route = text, (name, model)
+        except Exception as ex:  # noqa: BLE001 - this take falls back to one whole pass at release
+            take.stream = False
+            _log.warning('take %s: decoding a stretch while recording failed (%r); it gets a whole pass at release', take.id, ex)
+        finally:
+            self.cur_seg = None
+
+    def _finish_stream(self, take, name, model):
+        """At release: the stretches are already decoded (they were ahead in the FIFO); decode only the tail."""
+        take.engine = name
+        text, prev_forced = '', False
+        for sg in take.segs:
+            text = _join(text, sg.text, prev_forced)
+            prev_forced = sg.forced
+        with take.lock:
+            tail = bytes(take.pcm[take.committed:])
+        if len(tail) >= 0.2 * 32000 and take.vad.voiced_s(take.committed) >= 0.1:
+            self.active = name
+            text = _join(text, self._decode_pcm(take, tail, name, model, {'key': self.skey(name)}), prev_forced)
+        _log.info('final pass %s: %d stretch(es) decoded while recording + a %.1fs tail', take.id, len(take.segs), len(tail) / 32000)
+        return text
+
     def _run(self):
         while True:
             take = self.q.get()
+            if isinstance(take, Seg):
+                try:
+                    self._run_seg(take)
+                except Exception:
+                    pass
+                continue
             if take.state == 'cancelled':
                 continue
             try:
@@ -1413,6 +1698,10 @@ class Engine:
                     if len(self.takes) >= MAX_TAKES:
                         raise RuntimeError('too_many_takes')
                 t = Take(self, tid, client_id=client_id, language=language, prompt=prompt)
+                try:
+                    t.stream = _streaming_enabled()
+                except Exception:
+                    t.stream = False
                 self.takes[tid] = t
                 self.turbo.prewarm()  # load a subprocess final engine while the user is still talking
         return t

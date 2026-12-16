@@ -125,10 +125,22 @@ Config keys (all under `stt.better_voice`, all optional):
 | `preview_model` | engine model from the table, or `auto`. The older `small` / `medium` / `none` still mean Moonshine at that size, or off. |
 | `final_backend` | `auto` (default) \| `mlx-whisper` \| `faster-whisper` |
 | `final_model` | engine model from the table, or `auto`. With `final_backend auto`, a `faster-whisper`-only model (`small.en`, `base.en`) selects `faster-whisper`. |
+| `transcribe_while_recording` | `false` (default) \| `true`. See below. |
 
 `auto` uses the profile setup recorded in `backends.json`; without one (an install from before engines were
 selectable) it is Moonshine + `faster-whisper`, exactly as before. An engine that is selected but not installed is
 skipped with a warning in the Hermes log.
+
+### Transcribe while recording (optional, off by default)
+
+`hermes config set stt.better_voice.transcribe_while_recording true` makes the final engine start on your take while
+you are still talking: at each pause of 0.6 s or more (once at least 6 s have built up), or at the quietest moment
+after about 24 s without a pause, the finished stretch is transcribed in the background. When you release, only the
+last stretch is left, so long takes finish sooner. Short takes (under about 6 s) are unchanged.
+
+It is off by default because on the test set the `faster-whisper` engine was slightly less accurate in this mode
+(WER 7.3 % vs 4.6 % for one pass over the whole take, from one dropped repeated sentence); `mlx-whisper` was not
+(3.9 % vs 4.6 %). If a stretch fails, the take quietly gets one normal pass over the whole recording at release.
 
 Tips:
 - Always set your language (`hermes config set stt.language en`). With `faster-whisper`, leaving it unset makes
@@ -231,6 +243,7 @@ python tests/smoke.py your.wav                          # the configured/auto en
 python tests/smoke.py --final faster-whisper your.wav   # the in-process fallback engine
 python tests/smoke.py --preview moonshine your.wav
 python tests/engines.py your.wav                        # routing, fallback, timeout kill/respawn, ETA per engine
+python tests/stream.py your.wav                         # transcribe while recording: cuts, tail-only release, fallbacks
 python tests/hardening.py your.wav
 ```
 
