@@ -2,6 +2,7 @@
 
 ## Unreleased (engine follow-ups)
 - **Transcribe while recording (off by default):** `stt.better_voice.transcribe_while_recording true` decodes finished stretches of a take (cut at pauses of 0.6 s or more, or at a quiet point after about 24 s) with the final engine while you talk, so only the tail is left at release. Works with `mlx-whisper` and `faster-whisper`; any failure falls back to one whole pass.
+- **Setup reads `stt.language`** (read-only) and records it in `backends.json`; every final engine gets that language when the config has none, so takes never fall back to per-take language detection. For a non-English language the automatic profile has no live preview (all preview engines are English-only), and `--check` smoke-decodes in that language.
 
 ## Unreleased (lower-audio)
 - **Lower other audio while dictating (macOS, off by default):** other sound drops to a level you choose (0–50% *of the current volume*, 25% by default, never louder) just after the start beep, and comes back just before the stop beep. Esc, cancel and a lost microphone restore it too. A 3-second lease renewed every second, a crash-restore state file and "your own volume change wins" keep it from getting stuck low.

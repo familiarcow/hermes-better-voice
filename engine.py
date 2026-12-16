@@ -211,8 +211,12 @@ def _preview_choice():
         if prof.get('backend') in bk.PREVIEW:
             cands.append((prof['backend'], prof.get('model')))
         cands.append(('moonshine', 'small'))
+        lang = bk.norm_language(_stt_language())
         for name, model in cands:
             e = bk.PREVIEW[name]
+            if name != b and not bk.speaks(e, lang):
+                _warn_once('live preview: %s is English-only and stt.language is %r; no preview (set preview_backend to force one)', name, lang)
+                continue
             model = model if model in e['models'] else (m if m in e['models'] else e['default_model'])
             if bk.installed(rt, 'preview', name, model):
                 return (name, model)
@@ -385,11 +389,21 @@ def _stt_section():
         return {}
 
 
+def _setup_language():
+    """The stt.language setup recorded in $RT/backends.json ('' if none): used when config has no language, so every
+    engine still gets one instead of detecting it per take."""
+    try:
+        v = _backends().read_manifest(_rt()).get('language')
+        return _backends().norm_language(v)
+    except Exception:
+        return ''
+
+
 def _stt_language():
     s = _stt_section()
     loc = s.get('local') if isinstance(s.get('local'), dict) else {}
     v = loc.get('language') or s.get('language')
-    return v if isinstance(v, str) else ''
+    return (v.strip() if isinstance(v, str) and v.strip().lower() != 'auto' else '') or _setup_language()
 
 
 def _stt_prompt():
@@ -1131,6 +1145,8 @@ class Turbo:
                                 prompt_present=isinstance(take.prompt, str))
         if cfg is None:
             raise RuntimeError('stt_unavailable')
+        if not cfg.get('language'):
+            cfg['language'] = _setup_language() or None   # config has none: the language setup recorded, if any
         return cfg
 
     def _retire(self, chain):

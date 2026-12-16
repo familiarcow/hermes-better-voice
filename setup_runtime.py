@@ -50,6 +50,46 @@ UA = 'better-voice-setup'
 OLD_FINAL = list(bk.FINAL['faster-whisper']['models'])
 
 
+# ---- stt.language (read-only) ------------------------------------------------------------------------------------
+def read_stt_language(path=None):
+    """stt.local.language or stt.language from $HERMES_HOME/config.yaml, normalised ('en-US' -> 'en'); '' if unset.
+    Read-only. PyYAML if this Python has it, otherwise a small parser for the two keys (setup runs on any python3)."""
+    p = Path(path) if path else HOME / 'config.yaml'
+    try:
+        text = p.read_text()
+    except OSError:
+        return ''
+    try:
+        import yaml
+        stt = (yaml.safe_load(text) or {}).get('stt') or {}
+        loc = stt.get('local') if isinstance(stt.get('local'), dict) else {}
+        return bk.norm_language(loc.get('language') or stt.get('language'))
+    except ImportError:
+        pass
+    except Exception:
+        return ''
+    found, block, child, sub_ind = {}, False, None, None
+    for raw in text.splitlines():
+        line = raw.split(' #')[0].rstrip()
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        ind = len(line) - len(line.lstrip())
+        key, _, val = line.strip().partition(':')
+        val = val.strip().strip('"\'')
+        if ind == 0:
+            block, child = key == 'stt', None
+            continue
+        if not block:
+            continue
+        if sub_ind is None or ind <= sub_ind:
+            sub_ind, child = ind, key
+            if key == 'language':
+                found.setdefault('stt', val)
+        elif child == 'local' and key == 'language':
+            found['local'] = val
+    return bk.norm_language(found.get('local') or found.get('stt'))
+
+
 # ---- pythons and venvs ----------------------------------------------------------------------------------------
 def _py_ver(exe):
     try:
@@ -317,11 +357,12 @@ def record_install(kind, name, model):
     write_manifest(d)
 
 
-def record_profile(preview, final):
+def record_profile(preview, final, language=''):
     d = bk.read_manifest(RT)
     d['version'] = 1
     d['profile'] = {'preview': {'backend': preview[0], 'model': preview[1]},
                     'final': {'backend': final[0], 'model': final[1]}}
+    d['language'] = language or None   # stt.language at setup time; the engine uses it when config has none
     d['detected'] = bk.detect()
     write_manifest(d)
 
@@ -352,7 +393,7 @@ def _silence_wav():
     return p
 
 
-def smoke_final(name, model):
+def smoke_final(name, model, language='en'):
     e = bk.FINAL[name]
     py, d = bk.venv_python(RT, e['venv']), bk.model_dir(RT, 'final', name, model)
     t0 = time.monotonic()
@@ -364,7 +405,7 @@ def smoke_final(name, model):
         if ready.get('t') != 'ready':
             return f'FAIL (start: {ready.get("msg", "no ready")})'
         t1 = time.monotonic()
-        p.stdin.write(json.dumps({'id': 1, 'wav': wav, 'language': 'en'}) + '\n')
+        p.stdin.write(json.dumps({'id': 1, 'wav': wav, 'language': language or 'en'}) + '\n')
         p.stdin.flush()
         while True:
             msg = json.loads(p.stdout.readline() or '{"t":"eof"}')
@@ -418,7 +459,10 @@ def verify_model(kind, name, model):
 def check(smoke=True):
     mach = bk.detect()
     man = bk.read_manifest(RT)
+    lang = read_stt_language()
     print(f'runtime dir: {RT}\nmachine: {mach}')
+    print(f'stt.language: {lang or "not set (Whisper detects the language on every take: slower; set it with hermes config set stt.language en)"}'
+          + (f'; setup recorded {man["language"]!r}' if man.get('language') else ''))
     print(f'profile: {json.dumps(man.get("profile")) if man.get("profile") else "none (auto = Moonshine + faster-whisper)"}')
     ok = True
     for kind, reg in (('preview', bk.PREVIEW), ('final', bk.FINAL)):
@@ -435,7 +479,7 @@ def check(smoke=True):
                 v = verify_model(kind, name, model)
                 line = f'    model {model:<20} {v}'
                 if smoke and venv_ok and v in ('sha256 ok', 'present'):
-                    r = smoke_final(name, model) if kind == 'final' else smoke_preview(name, model)
+                    r = smoke_final(name, model, lang) if kind == 'final' else smoke_preview(name, model)
                     line += f'; worker {r}'
                     ok &= r.startswith('ok')
                 ok &= not v.startswith('BAD')
@@ -491,19 +535,28 @@ def main():
             if not (a.preview or a.final or a.live):
                 print('\nDone. The profile (what `auto` uses) is unchanged; select the new engine in config to use it.')
                 return
-        auto = bk.pick(mach)
+        lang = read_stt_language()
+        auto = bk.pick(mach, lang)
         preview = parse_choice('preview', a.live or a.preview) if (a.live or a.preview) else auto['preview']
         final = parse_choice('final', a.final) if a.final else auto['final']
         for kind, (name, model) in (('preview', preview), ('final', final)):
             if name != 'none' and not bk.supported(bk.entry(kind, name), mach):
                 sys.exit(f'{name} does not run on this machine ({mach}). See --list.')
+            if name != 'none' and not bk.speaks(bk.entry(kind, name), lang):
+                print(f'note: {name} only understands {", ".join(bk.entry(kind, name)["languages"])}, and stt.language is {lang!r}')
+        if lang:
+            print(f'stt.language: {lang} (passed to every engine; no per-take language detection)'
+                  + ('' if lang == 'en' or a.live or a.preview else '; no live preview: every preview engine is English-only'))
+        else:
+            print('stt.language is not set: Whisper will detect the language on every take (slower). Set it with:\n'
+                  '  hermes config set stt.language en')
         print(f'machine: {mach}\nprofile: preview={preview[0]}{":" + preview[1] if preview[1] else ""}  final={final[0]}:{final[1]}')
         sizes = [bk.entry(k, n)['models'][m].get('size', 0) for k, (n, m) in (('preview', preview), ('final', final)) if n != 'none']
         print(f'downloads (at most, files already present are reused): ~{sum(sizes) / 1e9:.2f} GB of models plus Python packages')
         if preview[0] != 'none':
             install('preview', *preview)
         install('final', *final)
-        record_profile(preview, final)
+        record_profile(preview, final, lang)
     except (subprocess.CalledProcessError, OSError, RuntimeError) as ex:
         sys.exit(f'\nSetup step failed ({ex}). This usually means no internet or a blocked download. Fix that and re-run; finished steps are reused.')
     print('\nDone. Recorded in', RT / bk.MANIFEST)

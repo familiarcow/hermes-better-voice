@@ -143,8 +143,11 @@ It is off by default because on the test set the `faster-whisper` engine was sli
 (3.9 % vs 4.6 %). If a stretch fails, the take quietly gets one normal pass over the whole recording at release.
 
 Tips:
-- Always set your language (`hermes config set stt.language en`). With `faster-whisper`, leaving it unset makes
-  every take about twice as slow (language detection).
+- Always set your language (`hermes config set stt.language en`) before running setup. With `faster-whisper`, leaving
+  it unset makes every take about twice as slow (language detection). Setup reads `stt.language` (it never writes your
+  config), records it in `backends.json`, and the engine passes it to every final engine, also if the config key is
+  later removed. For a language other than English setup picks no live preview, because every preview engine is
+  English-only (an explicit `preview_backend` is still honoured).
 - Low on memory? Use `final_model large-v3-turbo-q4` (Apple Silicon, after `setup_runtime.py --add final=mlx-whisper:large-v3-turbo-q4`) or `preview_backend none`.
 - Bias the final pass toward names, acronyms, and project jargon: `hermes config set stt.prompt "Your Company, Colleague Name, ProductName"`.
 
@@ -244,6 +247,7 @@ python tests/smoke.py --final faster-whisper your.wav   # the in-process fallbac
 python tests/smoke.py --preview moonshine your.wav
 python tests/engines.py your.wav                        # routing, fallback, timeout kill/respawn, ETA per engine
 python tests/stream.py your.wav                         # transcribe while recording: cuts, tail-only release, fallbacks
+python tests/language.py                                # stt.language: setup reads/records it, every engine gets it
 python tests/hardening.py your.wav
 ```
 
