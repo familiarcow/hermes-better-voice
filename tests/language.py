@@ -73,6 +73,7 @@ check('manifest records language', json.loads((TMP / 'backends.json').read_text(
 
 # ---- the engine: config language > setup's recorded language ----
 m._rt = lambda: TMP
+m._ert = lambda: TMP  # the engine install too (never the live one)
 STT.clear(); STT.update(language='en')
 check('engine: config language wins', m._stt_language() == 'en')
 STT.clear()
