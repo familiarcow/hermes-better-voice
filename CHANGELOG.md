@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (filler words)
+- **Remove filler words** (Settings → Text, on by default): drops "um", "uh", "erm", "hmm" from the inserted text and the live preview, fixing punctuation and capitals around them. "Like" and "you know" are kept.
+- Live preview capitalises the first word and "I"; the landed-text glow only shows when the text joins existing text.
+
 ## Unreleased (worklet)
 - **Mic capture on an AudioWorklet:** replaces the deprecated `ScriptProcessorNode` (Chromium's console deprecation warning is gone). Same 16 kHz Int16 PCM in the same 2048-sample blocks, same pre-roll and waveform; the worklet loads from a Blob URL and the old ScriptProcessor stays as an automatic fallback. New test: `tests/mic_worklet.mjs`.
 

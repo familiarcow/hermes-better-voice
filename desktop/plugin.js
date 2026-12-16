@@ -60,7 +60,8 @@ const DEFAULTS = {
   sendAttachments: true, // click the composer's own Send button so attachments go too
   duckOthers: false, // macOS: lower other audio while dictating
   duckLevelPct: 25, // 0-50 in steps of 5: % OF THE CURRENT volume (relative, never louder)
-  animations: true // live words fade in from the accent; landed text glows briefly (off under prefers-reduced-motion)
+  animations: true, // live words fade in from the accent; landed text glows briefly (off under prefers-reduced-motion)
+  removeFillers: true // drop "um", "uh", "erm", "hmm" from the inserted text and the live preview
 }
 const HOLD_CHOICES = [150, 250, 400]
 
@@ -80,6 +81,35 @@ export function casePreviewWord(w, i) {
   if (/^i(?:['’](?:m|ll|ve|d|s))?$/.test(w)) return 'I' + w.slice(1)
   if (i === 0 && /^[a-z]/.test(w)) return w.charAt(0).toUpperCase() + w.slice(1)
   return w
+}
+
+// Filler sounds only ("um", "uh", "erm", "hmm"…). Words that can carry meaning ("like", "you know", "so") are kept.
+const FILLER_WORD = /^(?:u+[hm]+|u+h+m+|e+r+m+|e+r+|a+h+|h+m+|m+h*m+)$/i
+export function isFillerWord(w) {
+  return FILLER_WORD.test(String(w || '').replace(/[.,!?;:…-]+$/, ''))
+}
+export function removeFillers(text) {
+  if (typeof text !== 'string' || !text) return text
+  const out = []
+  let capNext = false
+  for (const tok of text.split(/(\s+)/)) {
+    if (/^\s+$/.test(tok) || !tok) continue
+    const m = tok.match(/^(.*?)([.,!?;:…-]*)$/)
+    const word = m[1], punct = m[2]
+    if (isFillerWord(word)) {
+      // keep a sentence end ("so. um." -> "so."); drop a bare comma/ellipsis after the filler
+      if (/[.!?]/.test(punct) && out.length && !/[.!?]$/.test(out[out.length - 1])) {
+        out[out.length - 1] = out[out.length - 1].replace(/[,;:…-]+$/, '') + punct.replace(/[^.!?]/g, '').slice(0, 1)
+      }
+      if (!out.length || /[.!?]$/.test(out[out.length - 1])) capNext = true
+      continue
+    }
+    let w = tok
+    if (capNext && /^[a-z]/.test(w)) w = w.charAt(0).toUpperCase() + w.slice(1)
+    capNext = false
+    out.push(w)
+  }
+  return out.join(' ')
 }
 
 const LAND_STEPS = 10 // landed-text highlight: colour steps over LAND_MS
@@ -164,7 +194,8 @@ const sanitize = raw => {
     sendAttachments: bool('sendAttachments', DEFAULTS.sendAttachments),
     duckOthers: bool('duckOthers', DEFAULTS.duckOthers),
     duckLevelPct: DUCK_LEVELS.includes(Number(r.duckLevelPct)) ? Number(r.duckLevelPct) : DEFAULTS.duckLevelPct,
-    animations: bool('animations', DEFAULTS.animations)
+    animations: bool('animations', DEFAULTS.animations),
+    removeFillers: bool('removeFillers', DEFAULTS.removeFillers)
   }
 }
 
@@ -1400,6 +1431,7 @@ export default {
             await finishBar(t)
             if (disposed || t.aborted || t.state !== 'processing') return
             t.text = String(r.text || '').trim()
+            if (P().removeFillers) t.text = removeFillers(t.text).trim()
             t.state = t.text ? 'ready' : 'empty'
             notify()
             return drain()
@@ -2341,7 +2373,8 @@ export default {
     // so only they play the fade-in; a batch of new words ripples in left to right (35 ms apart, capped)
     const previewSpans = t => {
       if (t.pvText !== t.partial) {
-        const pv = previewWords(t.pv, t.partial)
+        const live = P().removeFillers ? t.partial.split(/\s+/).filter(w => w && !isFillerWord(w)).join(' ') : t.partial
+        const pv = previewWords(t.pv, live)
         const delays = new Map()
         pv.keys.forEach((k, i) => delays.set(k, i < pv.fresh ? (t.pv?.delays.get(k) ?? 0) : Math.min(200, (i - pv.fresh) * 35)))
         t.pv = { ...pv, delays }
@@ -3098,6 +3131,13 @@ export default {
               'dictation rows slide in and out. Always off when your system asks to reduce motion.',
             checked: p.animations,
             onChange: on => update({ animations: on })
+          }),
+          jsx(ToggleRow, {
+            key: 'fillers',
+            label: 'Remove filler words',
+            description: 'Leave out "um", "uh", "erm" and "hmm". Words that can carry meaning, like "like" or "you know", are kept.',
+            checked: p.removeFillers,
+            onChange: on => update({ removeFillers: on })
           }),
           jsx(ListRow, {
             key: 'style',

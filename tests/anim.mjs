@@ -14,7 +14,7 @@ src = src.replace(/^import \{[^}]*\} from 'react\/jsx-runtime'\n/m, 'const jsx=0
 src += '\nexport { sanitize as __sanitize }\n'
 const dir = mkdtempSync(join(tmpdir(), 'bv-anim-'))
 writeFileSync(join(dir, 'plugin.mjs'), src)
-const { previewWords, insertedSpan, casePreviewWord, __sanitize: sanitize } = await import(pathToFileURL(join(dir, 'plugin.mjs')).href)
+const { previewWords, insertedSpan, casePreviewWord, removeFillers, __sanitize: sanitize } = await import(pathToFileURL(join(dir, 'plugin.mjs')).href)
 
 let ok = true
 const eq = (name, got, want) => {
@@ -59,6 +59,13 @@ const cased = 'i think i\'m going to test it i\'ll see'.split(' ').map((w, i) =>
 eq('preview casing: first word + I forms', cased, "I think I'm going to test it I'll see")
 eq('preview casing: later words untouched', casePreviewWord('hello', 3), 'hello')
 eq('preview casing: "it" is not "I"', casePreviewWord('it', 2), 'it')
+
+// removeFillers
+eq('fillers: mid-sentence', removeFillers('I think, um, we should go.'), 'I think, we should go.')
+eq('fillers: sentence start recapitalised', removeFillers('Um, so we should go. Uh, maybe not.'), 'So we should go. Maybe not.')
+eq('fillers: variants', removeFillers('umm uhh erm hmm okay'), 'Okay')
+eq('fillers: meaning words kept', removeFillers('It was like, you know, umbrella and summer.'), 'It was like, you know, umbrella and summer.')
+eq('fillers: sentence end kept', removeFillers('We should go, um.'), 'We should go.')
 
 // glow only when the composer already had text
 eq('land skips an empty composer', /if \(!String\(before \|\| ''\)\.trim\(\)\) return/.test(readFileSync(join(root, 'desktop', 'plugin.js'), 'utf8')), true)
