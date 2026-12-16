@@ -117,7 +117,8 @@ FINAL = {
         'default_model': 'large-v3-turbo',
         'low_ram_model': 'large-v3-turbo-q4',          # Apple Silicon with <= 8 GB
         'platforms': {'os': ['darwin'], 'arch': ['arm64'], 'macos_min': 14},
-        'est': {'window_s': 0.35, 'load_s': 3.0},       # warm ~0.26-0.39 s per take on an M6; load = spawn + warm-up
+        'est': {'window_s': 0.27, 'rate': 0.0075, 'load_s': 3.0},  # fitted on an M6 (0.26 s at 1 s, 0.78 s at 35 s);
+                                                                    # load = spawn + imports + model + warm-up
         'licence': 'MIT / MIT',
     },
 }

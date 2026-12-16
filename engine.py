@@ -393,6 +393,10 @@ class Pool:
         spawn = None
         with self.lock:
             self.workers = [w for w in self.workers if not (w.dead and w.take is None)]
+            stale = [w for w in self.workers if w.take is None and (w.backend, w.model) != (backend, model)]
+            self.workers = [w for w in self.workers if w not in stale]  # config switched engines: retire idle old ones
+            if stale:
+                threading.Thread(target=lambda ws=stale: [w.kill() for w in ws], daemon=True).start()
             for w in self.workers:
                 if w.take is None and w.alive() and w.ready.is_set() and (w.backend, w.model) == (backend, model):
                     w.take = take
@@ -790,8 +794,13 @@ class SubprocessFinal(FinalBackend):
                 self._kill_proc(proc)
                 raise RuntimeError(f'{self.name} worker failed to start: {msg.get("msg") or (self.tail[-1] if self.tail else "exited")}')
         self.proc, self.q, self.model = proc, q, model
-        _log.info('%s worker ready (%s) in %.2fs', self.name, model, time.monotonic() - t0)
-        return time.monotonic() - t0
+        dt = time.monotonic() - t0
+        _log.info('%s worker ready (%s) in %.2fs', self.name, model, dt)
+        try:
+            self.t._learn(self.name, dt, 0.0, 0.0)  # learn the cold-start cost here: prewarm spawns are timed too
+        except Exception:
+            pass
+        return dt
 
     @staticmethod
     def _kill_proc(proc):
@@ -856,7 +865,7 @@ class SubprocessFinal(FinalBackend):
         wav, tmp = self._wav_for(take, path)
         try:
             opts = self.t.settings_for(take)
-            load_s = self.ensure(model)
+            self.ensure(model)
             self.t.ran = True
             with self.lock:
                 proc, q = self.proc, self.q
@@ -898,7 +907,7 @@ class SubprocessFinal(FinalBackend):
                     dec = time.monotonic() - t1
                     speech = msg.get('speech_s')
                     try:
-                        self.t._learn(self.name, load_s, dec, float(speech) if speech is not None else self.t.audio_s(take))
+                        self.t._learn(self.name, 0.0, dec, float(speech) if speech is not None else self.t.audio_s(take))
                     except Exception:
                         pass
                     return msg.get('text') or ''
@@ -956,6 +965,16 @@ class Turbo:
             raise RuntimeError('stt_unavailable')
         return cfg
 
+    def _retire(self, chain):
+        """Config switched engines: stop subprocess workers this take's chain no longer uses (frees their memory)."""
+        keep = {n for n, _ in chain or []}
+        with self.lock:
+            idle = [b for n, b in self.backends.items() if n not in keep and isinstance(b, SubprocessFinal)]
+        for b in idle:
+            if b.alive():
+                _log.info('final engine switched away from %s; stopping its worker', b.name)
+                b.kill()
+
     def prewarm(self):
         """A take started recording: get its final engine loaded while the user talks (subprocess engines only)."""
         try:
@@ -989,6 +1008,11 @@ class Turbo:
         e = _backends().FINAL.get(name) or {}
         est = e.get('est') or {}
         return est.get('window_s', EST_BASE_DEFAULT_S), est.get('load_s', EST_LOAD_DEFAULT_S)
+
+    def _rate0(self, name):
+        """First-guess extra seconds per speech second (before the fit has enough spread to measure it)."""
+        e = _backends().FINAL.get(name) or {}
+        return (e.get('est') or {}).get('rate', EST_RATE_DEFAULT if self._whisper(name) else 0.0)
 
     # legacy single-backend views (tests and logs read these): the active backend's fit
     @property
@@ -1071,7 +1095,7 @@ class Turbo:
                 st['base'], st['rate'] = min(per, 60.0), rate
                 return
         # too few / too similar takes: keep the default per-second cost, the rest is per-window
-        rate = EST_RATE_DEFAULT if self._whisper(name) else 0.0
+        rate = self._rate0(name)
         st['rate'] = rate
         st['base'] = max(0.01, sum(v - rate * a for (w, a), v in zip(X, y)) / sum(w for w, _ in X))
 
@@ -1094,24 +1118,28 @@ class Turbo:
         name = backend or self.active or 'faster-whisper'
         st = self._st(name)
         dwin, _ = self._defaults(name)
-        rate = st['rate'] if st['rate'] is not None else (EST_RATE_DEFAULT if self._whisper(name) else 0.0)
+        rate = st['rate'] if st['rate'] is not None else self._rate0(name)
         win = st['base'] if st['base'] is not None else dwin
         a = audio if speech is None else speech
         return win * self._win(name, a) + rate * a
 
-    def _est_for(self, take, name, model):
+    def _est_for(self, take, name, model, loading=None):
+        """Decode estimate on (name, model), plus the cold load unless it is warm or (eta of a queue) an earlier take
+        in `loading` already pays for that load."""
         s = self.decode_est(self.audio_s(take), backend=name)
-        if not self.backend(name).is_warm(model):
+        if not self.backend(name).is_warm(model) and (loading is None or (name, model) not in loading):
             st = self._st(name)
             s += st['load_s'] if st['load_s'] is not None else self._defaults(name)[1]
+            if loading is not None:
+                loading.add((name, model))
         return s
 
-    def estimate(self, take):
+    def estimate(self, take, loading=None):
         """Expected seconds for take's whole final pass (load if cold + decode) on the engine it will use."""
         chain = getattr(take, 'route', None) or self.route(take)
         if not chain:
             return self.decode_est(self.audio_s(take), backend='faster-whisper')
-        return self._est_for(take, *chain[0])
+        return self._est_for(take, *chain[0], loading=loading)
 
     def _progress(self, take, name):
         """Mid-pass correction: speech length (after VAD where the engine has one), then window/segment completions."""
@@ -1148,17 +1176,19 @@ class Turbo:
         if take.state == 'finalizing':
             return max(0.0, (take.est_s or 0) - (now - (take.fin_at or now)))
         left = 0.0
+        loading = set()           # a cold engine is loaded once for the whole queue, not once per queued take
         cur = self.cur
         if cur is not None and cur is not take and cur.state == 'finalizing':
             left += max(0.0, (cur.est_s or 0) - (now - (cur.fin_at or now)))
+            loading.update((cur.route or [])[:1])
         with self.q.mutex:
             ahead = list(self.q.queue)
         for t in ahead:
             if t is take:
                 break
             if t.state != 'cancelled':
-                left += self.estimate(t)
-        return left + self.estimate(take)
+                left += self.estimate(t, loading)
+        return left + self.estimate(take, loading)
 
     @staticmethod
     def _ewma(old, new, a=0.35):
@@ -1261,6 +1291,7 @@ class Turbo:
                 take.est_s = self.estimate(take)
             except Exception:
                 take.est_s = EST_BASE_DEFAULT_S
+            self._retire(take.route)
             take.fin_at = time.monotonic()
             self.cur = take
             take.state = 'finalizing'
