@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""Better Voice one-time setup. Run it yourself; the plugin never downloads anything on its own.
+"""Better Voice setup. Run it yourself; the plugin never downloads anything on its own.
 
-    python3 setup_runtime.py                       # detect this machine, install its best preview + final engines
+    python3 setup_runtime.py                       # ONE STEP: pick + install this machine's engines, enable the plugin,
+                                                   #   point Hermes's speech-to-text at it, print the Desktop next step
+    python3 setup_runtime.py --dry-run             # the same plan, printed; nothing is downloaded or changed
+    python3 setup_runtime.py --engines-only        # engines only; don't touch Hermes's plugin list or config
+    python3 setup_runtime.py --language de         # set stt.language first (engines are then picked for it)
     python3 setup_runtime.py --list                # every engine/model: supported here? installed? size? licence
     python3 setup_runtime.py --check               # verify what is installed (sha256 + a 1 s smoke decode); no downloads
     python3 setup_runtime.py --preview sherpa-fastconformer --final mlx-whisper:large-v3-turbo   # explicit pair
@@ -16,8 +20,11 @@ installs from before the rename):
   - model files are downloaded once and checked against the sha256 pinned in backends.py (archives are unpacked
     with path checks). Files already in your Hugging Face cache are reused when their sha256 matches;
   - faster-whisper models go to the Hugging Face cache as before (faster-whisper itself lives in the Hermes env);
-  - the chosen engines are recorded in backends.json, which the plugin's `auto` setting reads.
-Needs internet for downloads only. Re-running is safe; verified files are reused.
+  - the chosen engines are recorded in backends.json, which the plugin's `auto` setting reads;
+  - unless --engines-only: `hermes plugins enable better-voice`, `hermes config set stt.provider better_voice` and
+    `stt.streaming` (true with a live preview), each only if it isn't already so. Needs `hermes` on PATH; without it
+    those steps are skipped and printed for you to run.
+Needs internet for downloads only. Re-running is safe; verified files are reused and settings already right are left.
 """
 import argparse
 import hashlib
@@ -488,6 +495,190 @@ def check(smoke=True):
     return ok
 
 
+# ---- one-step setup: why this pick, the Hermes side, the Desktop next step -----------------------------------------
+PLUGIN = 'better-voice'
+REPO = 'FamiliarCow/hermes-better-voice'
+MACHINE_ENV = 'BETTER_VOICE_SETUP_MACHINE'   # tests: pretend to be another machine (JSON; only with --dry-run)
+
+
+def detect_machine():
+    """bk.detect() plus 'nvidia' (an NVIDIA GPU that nvidia-smi can see). MACHINE_ENV overrides it for --dry-run tests."""
+    fake = os.environ.get(MACHINE_ENV)
+    if fake:
+        m = {'os': 'linux', 'arch': 'x86_64', 'macos': 0, 'ram_gb': 16.0, 'nvidia': False}
+        m.update(json.loads(fake))
+        return m
+    m = bk.detect()
+    m['nvidia'] = False
+    if m['os'] in ('linux', 'windows') and shutil.which('nvidia-smi'):
+        try:
+            r = subprocess.run(['nvidia-smi', '-L'], capture_output=True, text=True, timeout=10)
+            m['nvidia'] = r.returncode == 0 and 'GPU' in r.stdout
+        except Exception:
+            pass
+    return m
+
+
+def machine_label(m):
+    if m['os'] == 'darwin':
+        chip = 'Apple Silicon' if m['arch'] == 'arm64' else 'Intel'
+        return f'{chip} Mac, macOS {m["macos"] or "?"}, {m["ram_gb"]:g} GB RAM'
+    gpu = ', NVIDIA GPU' if m.get('nvidia') else ', no NVIDIA GPU'
+    return f'{m["os"].capitalize()} {m["arch"]}, {m["ram_gb"]:g} GB RAM{gpu}'
+
+
+def hermes_ships_faster_whisper(m):
+    """Hermes's local-STT extra (faster-whisper) has no wheels for Intel Macs or Windows on ARM (its pyproject gates them off)."""
+    return not ((m['os'] == 'darwin' and m['arch'] == 'x86_64') or (m['os'] == 'windows' and m['arch'] == 'arm64'))
+
+
+def explain(m, lang, preview, final):
+    """Plain-language reasons for this pick, with honest speeds (measured on an M6 Mac mini unless it says estimate)."""
+    out = []
+    fin, model = final
+    if fin == 'mlx-whisper':
+        out.append('Final text: Whisper large-v3-turbo on the Mac\'s GPU (mlx-whisper). About 0.3-0.4 s after you stop '
+                   'for takes up to ~12 s, ~0.8 s at 35 s (measured on an M6; older chips are slower).')
+        if model == 'large-v3-turbo-q4':
+            out.append(f'This Mac has {m["ram_gb"]:g} GB of RAM, so setup picks the 4-bit model (0.46 GB instead of '
+                       '1.6 GB, about 1.1 GB of memory in use instead of 2.2 GB). Same speed; its accuracy was only '
+                       'checked on a few clips. For full accuracy: --final mlx-whisper:large-v3-turbo.')
+    elif fin == 'faster-whisper':
+        if m['os'] == 'darwin' and m['arch'] == 'arm64':
+            out.append(f'Final text: faster-whisper on the CPU, because the GPU engine (mlx-whisper) needs macOS 14+ '
+                       f'and this Mac has macOS {m["macos"]}. About 4 s per take (measured on an M6 CPU). Update '
+                       'macOS and re-run setup for ~0.3 s.')
+        elif m.get('nvidia'):
+            out.append('Final text: Whisper large-v3-turbo with faster-whisper on your NVIDIA GPU (Hermes uses CUDA '
+                       'automatically when it can; stt.local.device cuda forces it). About 0.2-0.6 s per take on a '
+                       'recent card (estimate, not measured).')
+        else:
+            out.append('Final text: Whisper large-v3-turbo with faster-whisper on the CPU. About 4 s per take on a '
+                       'fast CPU (measured on an M6), more on older or laptop CPUs (estimate). Faster options: '
+                       '--final faster-whisper:small.en (English only, less accurate).')
+    if preview[0] == 'sherpa-fastconformer':
+        out.append('Live preview: sherpa-onnx FastConformer. Words appear about 0.3-0.4 s after you say them, '
+                   'lowercase without punctuation, using about half a CPU core (measured on an M6). English only.')
+    elif preview[0] == 'moonshine':
+        out.append('Live preview: Moonshine. Punctuated, about 0.5-0.6 s behind you, about one CPU core (measured on an M6). English only.')
+    elif lang and lang != 'en':
+        out.append(f'No live preview: your language is {lang!r} and every preview engine is English-only. '
+                   'You still get the accurate final text in your language.')
+    else:
+        out.append('No live preview (you chose none): text appears when you stop.')
+    return out
+
+
+def _hermes_exe():
+    return shutil.which('hermes')
+
+
+def _hermes(*args, timeout=120):
+    """Run a read-only hermes CLI query; (returncode, stdout), or (None, '') if it can't run."""
+    exe = _hermes_exe()
+    if not exe:
+        return None, ''
+    try:
+        r = subprocess.run([exe, *args], capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout
+    except Exception:
+        return None, ''
+
+
+def hermes_get(key):
+    rc, out = _hermes('config', 'get', key)
+    return out.strip() if rc == 0 else None
+
+
+def plugin_enabled():
+    """True / False, or None when Hermes can't say (no CLI, error, or the plugin isn't installed in Hermes)."""
+    rc, out = _hermes('plugins', 'list', '--json')
+    if rc != 0:
+        return None
+    try:
+        rows = json.loads(out)
+    except ValueError:
+        return None
+    for r in rows if isinstance(rows, list) else []:
+        if isinstance(r, dict) and r.get('name') == PLUGIN:
+            return r.get('status') == 'enabled'
+    return None
+
+
+def hermes_steps(m, preview, final, language=None):
+    """The Hermes-side changes as [{'what', 'cmd', 'state': 'done'|'todo'|'blocked', 'note'}]. Reads only."""
+    steps, have = [], bool(_hermes_exe())
+    if language:
+        cur = bk.norm_language(hermes_get('stt.language')) if have else None
+        steps.append({'what': f'set stt.language to {language}', 'cmd': ['config', 'set', 'stt.language', language],
+                      'state': 'done' if cur == language else 'todo', 'note': ''})
+    if final[0] == 'faster-whisper' and not hermes_ships_faster_whisper(m):
+        steps.append({'what': 'final engine', 'cmd': None, 'state': 'blocked',
+                      'note': 'Hermes can\'t install faster-whisper on this machine (no Intel-Mac / Windows-on-ARM '
+                              'wheels), and the GPU engine needs Apple Silicon. Better Voice has no final engine here '
+                              'yet, so setup leaves Hermes\'s speech-to-text as it is.'})
+        return steps
+    if final[0] == 'faster-whisper':
+        steps.append({'what': 'faster-whisper in Hermes\'s own Python (Hermes\'s local Whisper extra)',
+                      'cmd': ['tools', 'post-setup', 'faster_whisper'], 'state': 'todo',
+                      'note': 'installs it if missing; a no-op when it is already there'})
+    en = plugin_enabled() if have else None
+    steps.append({'what': f'enable the {PLUGIN} plugin', 'cmd': ['plugins', 'enable', PLUGIN],
+                  'state': 'done' if en else 'todo', 'note': ''})
+    want = {'stt.provider': 'better_voice', 'stt.streaming': 'false' if preview[0] == 'none' else 'true'}
+    for key, val in want.items():
+        cur = hermes_get(key) if have else None
+        same = cur is not None and cur.strip().strip('"\'').lower() == val
+        note = (f'was {cur!r}; to undo: hermes config set {key} {cur}'
+                if key == 'stt.provider' and cur and not same else '')
+        steps.append({'what': f'set {key} to {val}', 'cmd': ['config', 'set', key, val],
+                      'state': 'done' if same else 'todo', 'note': note})
+    return steps
+
+
+def print_hermes_steps(steps, dry):
+    have = bool(_hermes_exe())
+    print('\nHermes:' if have else '\nHermes: the `hermes` command is not on PATH, so setup can\'t change Hermes for '
+          'you. Run these yourself (on the computer Hermes runs on):')
+    for s in steps:
+        cmd = 'hermes ' + ' '.join(s['cmd']) if s['cmd'] else ''
+        if s['state'] == 'blocked':
+            print(f'  ! {s["note"]}')
+        elif s['state'] == 'done':
+            print(f'  - {s["what"]}: already so')
+        elif not have:
+            print(f'    {cmd}')
+        else:
+            print(f'  - {s["what"]}: {"would run" if dry else "running"} `{cmd}`' + (f' ({s["note"]})' if s['note'] else ''))
+
+
+def apply_hermes_steps(steps):
+    """Run the 'todo' steps with the hermes CLI (output shown). Returns the commands that failed."""
+    exe, failed = _hermes_exe(), []
+    if not exe:
+        return []
+    for s in steps:
+        if s['state'] != 'todo' or not s['cmd']:
+            continue
+        try:
+            rc = subprocess.run([exe, *s['cmd']], timeout=1800).returncode
+        except Exception as ex:
+            print(f'  {ex}')
+            rc = 1
+        if rc != 0:
+            failed.append('hermes ' + ' '.join(s['cmd']))
+    return failed
+
+
+def desktop_next_steps():
+    return ('\nNext: the Desktop half (where you use Hermes Desktop)\n'
+            '  - Same computer as Hermes: open Hermes Desktop > Capabilities > Plugins, click Rescan, turn on\n'
+            '    Better Voice, then Cmd+K > "Reload desktop plugins".\n'
+            '  - Hermes Desktop on another computer: there, Capabilities > Plugins > Install from Git >\n'
+            f'    {REPO}, with Desktop checked. Nothing else to install on that computer.\n'
+            '  Then hold Space in the composer and talk. Settings > Plugins > Better Voice > Engines shows what is in use.')
+
+
 # ---- CLI --------------------------------------------------------------------------------------------------------
 def parse_choice(kind, s):
     """'name[:model]' -> (name, model); also the older forms: --live small|medium|none, --final <faster-whisper model>."""
@@ -517,12 +708,23 @@ def main():
     ap.add_argument('--list', action='store_true')
     ap.add_argument('--check', action='store_true')
     ap.add_argument('--no-smoke', action='store_true', help='with --check: skip starting the workers')
+    ap.add_argument('--dry-run', action='store_true', help='print the plan (engines, downloads, Hermes changes); change nothing')
+    ap.add_argument('--engines-only', action='store_true',
+                    help="install engines only; don't enable the plugin or set stt.provider / stt.streaming")
+    ap.add_argument('--all', action='store_true', help='the default: engines + plugin + Hermes speech-to-text settings')
+    ap.add_argument('--language', metavar='CODE', help='set stt.language (en, de, fr...) first; engines are picked for it')
     a = ap.parse_args()
     if a.list:
         return list_engines()
     if a.check:
         sys.exit(0 if check(smoke=not a.no_smoke) else 1)
-    mach = bk.detect()
+    if a.all and a.engines_only:
+        sys.exit('--all and --engines-only contradict each other; pick one.')
+    if os.environ.get(MACHINE_ENV) and not a.dry_run:
+        sys.exit(f'{MACHINE_ENV} is for --dry-run only.')
+    if a.add and a.dry_run:
+        sys.exit('--add has no dry run; see --list for sizes.')
+    mach = detect_machine()
     try:
         if a.add:
             for spec in a.add:
@@ -535,36 +737,78 @@ def main():
             if not (a.preview or a.final or a.live):
                 print('\nDone. The profile (what `auto` uses) is unchanged; select the new engine in config to use it.')
                 return
-        lang = read_stt_language()
+        set_lang = bk.norm_language(a.language) if a.language else ''
+        if a.language and not (set_lang.isalpha() and 2 <= len(set_lang) <= 3):
+            sys.exit(f'--language wants a language code like en or de, got {a.language!r}')
+        lang = set_lang or read_stt_language()
         auto = bk.pick(mach, lang)
         preview = parse_choice('preview', a.live or a.preview) if (a.live or a.preview) else auto['preview']
         final = parse_choice('final', a.final) if a.final else auto['final']
         for kind, (name, model) in (('preview', preview), ('final', final)):
             if name != 'none' and not bk.supported(bk.entry(kind, name), mach):
-                sys.exit(f'{name} does not run on this machine ({mach}). See --list.')
+                sys.exit(f'{name} does not run on this machine ({machine_label(mach)}). See --list.')
             if name != 'none' and not bk.speaks(bk.entry(kind, name), lang):
                 print(f'note: {name} only understands {", ".join(bk.entry(kind, name)["languages"])}, and stt.language is {lang!r}')
+
+        print(('DRY RUN: nothing will be downloaded or changed.\n\n' if a.dry_run else '')
+              + f'This computer: {machine_label(mach)}')
         if lang:
-            print(f'stt.language: {lang} (passed to every engine; no per-take language detection)'
-                  + ('' if lang == 'en' or a.live or a.preview else '; no live preview: every preview engine is English-only'))
+            print(f'Language: {lang} (every engine gets it; no per-take language detection)')
         else:
-            print('stt.language is not set: Whisper will detect the language on every take (slower). Set it with:\n'
-                  '  hermes config set stt.language en')
-        print(f'machine: {mach}\nprofile: preview={preview[0]}{":" + preview[1] if preview[1] else ""}  final={final[0]}:{final[1]}')
-        sizes = [bk.entry(k, n)['models'][m].get('size', 0) for k, (n, m) in (('preview', preview), ('final', final)) if n != 'none']
-        print(f'downloads (at most, files already present are reused): ~{sum(sizes) / 1e9:.2f} GB of models plus Python packages')
-        if preview[0] != 'none':
-            install('preview', *preview)
-        install('final', *final)
+            print('Language: not set. Whisper then detects it on every take, which is slower (about +4 s per take on\n'
+                  '  faster-whisper). Re-run with --language en (or your language) to set it.')
+        print('\nWhat setup picks, and why:')
+        for line in explain(mach, lang, preview, final):
+            print('  - ' + line)
+        print(f'  (profile: preview={preview[0]}{":" + preview[1] if preview[1] else ""}  final={final[0]}:{final[1]})')
+        todo = [(k, n, mo) for k, (n, mo) in (('preview', preview), ('final', final)) if n != 'none']
+        missing = [(k, n, mo) for k, n, mo in todo if not bk.installed(RT, k, n, mo)]
+        print('\nEngines:')
+        for k, n, mo in todo:
+            size = bk.entry(k, n)['models'][mo].get('size', 0) / 1e9
+            print(f'  - {k} {n}:{mo}: ' + ('already installed (re-checked, nothing re-downloaded)'
+                                         if (k, n, mo) not in missing else f'download ~{size:.2f} GB plus Python packages'))
+        print(f'  into {RT}')
+        if not missing:
+            print('  Nothing to download.')
+
+        steps = []
+        if not a.engines_only:
+            steps = hermes_steps(mach, preview, final, set_lang)
+            print_hermes_steps(steps, a.dry_run)
+        elif set_lang:
+            print(f'\n--engines-only: stt.language is not written; setup records {set_lang!r} for Better Voice only.')
+        no_final = final[0] == 'faster-whisper' and not hermes_ships_faster_whisper(mach)
+        if no_final and a.engines_only:
+            print('\n! Hermes can\'t install faster-whisper on this machine, so Better Voice would have no final engine here.')
+        if a.dry_run:
+            nothing = not missing and not any(s['state'] == 'todo' for s in steps)
+            print(('\nAlready set up: a real run would only re-check the files.' if nothing else
+                   '\nRun it without --dry-run to do this.') +('' if a.engines_only or no_final else '\n' + desktop_next_steps()))
+            return
+        if no_final:
+            sys.exit('\nStopped before downloading anything: Better Voice has no final engine for this machine yet '
+                     '(see above). Nothing was changed.')
+
+        print()
+        for k, n, mo in todo:
+            install(k, n, mo)
         record_profile(preview, final, lang)
     except (subprocess.CalledProcessError, OSError, RuntimeError) as ex:
         sys.exit(f'\nSetup step failed ({ex}). This usually means no internet or a blocked download. Fix that and re-run; finished steps are reused.')
-    print('\nDone. Recorded in', RT / bk.MANIFEST)
-    print('Enable it in Hermes (the engine keys default to auto, which uses this profile):')
-    print('  hermes plugins enable better-voice')
-    print('  hermes config set stt.provider better_voice')
-    print('  hermes config set stt.streaming', 'false' if preview[0] == 'none' else 'true')
-    print('Then install the desktop half (see README) and reload desktop plugins. Check with: setup_runtime.py --check')
+    print('\nEngines done. Recorded in', RT / bk.MANIFEST)
+    failed = apply_hermes_steps(steps) if steps else []
+    if a.engines_only:
+        print('Hermes was not changed (--engines-only). To use Better Voice:')
+        print(f'  hermes plugins enable {PLUGIN}')
+        print('  hermes config set stt.provider better_voice')
+        print('  hermes config set stt.streaming', 'false' if preview[0] == 'none' else 'true')
+    elif failed:
+        print('\nThese Hermes steps failed; run them yourself:\n  ' + '\n  '.join(failed))
+    elif _hermes_exe():
+        print('\nHermes is set up. If Hermes printed a restart or reload hint above, do that once.')
+    print(desktop_next_steps())
+    print('\nCheck everything any time with: python3 ' + str(HERE / 'setup_runtime.py') + ' --check')
 
 
 if __name__ == '__main__':

@@ -1,4 +1,4 @@
-"""The helper-setup skill is registered by register(), its name matches what plugin.js's Set up request asks for,
+"""The setup and helper skills are registered by register(), its name matches what plugin.js's Set up request asks for,
 and the helper paths it names match the shipped files. Usage: hermes-venv-python -I tests/skill.py"""
 import importlib.util, os, re, sys, types
 from pathlib import Path
@@ -34,9 +34,19 @@ try:
     init.register(Ctx())
 finally:
     importlib.util.spec_from_file_location = real_sffl
-check('register() registers the skill', len(calls) == 1 and calls[0][0] == 'better-voice-helper' and calls[0][1].exists(), calls)
+names = sorted(c[0] for c in calls)
+check('register() registers both skills', names == ['better-voice-helper', 'better-voice-setup'] and all(c[1].exists() and c[2] for c in calls), calls)
+for n in names:
+    check(f'{n}: SKILL.md frontmatter name matches the folder',
+          re.search(rf'^name: {n}$', (P / 'skills' / n / 'SKILL.md').read_text(), re.M) is not None)
 md = (P / 'skills' / 'better-voice-helper' / 'SKILL.md').read_text()
-check('SKILL.md frontmatter name matches', re.search(r'^name: better-voice-helper$', md, re.M) is not None)
+setup_md = (P / 'skills' / 'better-voice-setup' / 'SKILL.md').read_text()
+su = (P / 'setup_runtime.py').read_text()
+check('setup skill only names setup flags that exist', all(f"'{f}'" in su for f in re.findall(r'(--[a-z][a-z-]+)', setup_md)
+      if f not in ('--yes', '--help')), re.findall(r'(--[a-z][a-z-]+)', setup_md))
+check('setup skill asks before downloading and covers both Desktop cases',
+      'ask before downloading' in setup_md.lower() and 'Same computer' in setup_md and 'Different computer' in setup_md
+      and 'Install from Git' in setup_md and '--dry-run' in setup_md)
 js = (P / 'desktop' / 'plugin.js').read_text()
 check('plugin.js Set up request names the qualified skill', 'better-voice:better-voice-helper' in js)
 check('skill and plugin.js agree on the helper path', 'desktop-plugins/better-voice/helper/install.sh' in md
