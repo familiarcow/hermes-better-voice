@@ -43,7 +43,17 @@ import wave
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-HOME = Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes')
+def _hermes_home():
+    """$HERMES_HOME, else the Hermes folder this plugin is installed in (<home>/plugins/better-voice — right on Windows,
+    where Hermes uses %LOCALAPPDATA%\\hermes), else ~/.hermes."""
+    if os.environ.get('HERMES_HOME'):
+        return Path(os.environ['HERMES_HOME'])
+    if HERE.parent.name == 'plugins' and (HERE.parent.parent / 'config.yaml').exists():
+        return HERE.parent.parent
+    return Path.home() / '.hermes'
+
+
+HOME = _hermes_home()
 _spec = importlib.util.spec_from_file_location('_better_voice_backends', HERE / 'backends.py')
 bk = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(bk)
@@ -300,7 +310,7 @@ def setup_faster_whisper(name):
         return
     print(f'Downloading faster-whisper model {name} ({repo})...')
     tmp = HOME / 'better-voice-setup-venv'
-    py = tmp / 'bin' / 'python'
+    py = bk.venv_python(HOME, 'better-voice-setup-venv')  # Scripts\python.exe on Windows
     try:
         if not py.exists():
             run(find_python(), '-m', 'venv', tmp)

@@ -22,9 +22,9 @@ script finds a newer one itself, or tells you what to install).
 
 The plugin's `docs/SETUP.md` has one section per kind of computer (what works, exact steps, fallbacks). Read the
 matching section before you start on anything other than an Apple Silicon Mac; only Apple Silicon has been tested.
-**On Windows** Hermes's folder is `%LOCALAPPDATA%\hermes`, not `~/.hermes`: set `HERMES_HOME` to the folder that
-`hermes config path` is in before every setup command, use `py` (or `python`) instead of `python3`, and follow that
-section's step for downloading the Whisper model first (setup's own download of it fails on Windows today).
+**On Windows** Hermes's folder is `%LOCALAPPDATA%\hermes`, not `~/.hermes`. Setup finds it from where the plugin is
+installed; setting `HERMES_HOME` to the folder `hermes config path` is in keeps the guide's paths working. Use `py`
+(or `python`) instead of `python3`.
 
 ## Steps
 1. **Language.** Ask which language they dictate in, unless they already said it or

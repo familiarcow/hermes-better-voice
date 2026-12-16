@@ -102,9 +102,11 @@ check('Desktop step names Ctrl+K for Windows/Linux', 'Ctrl+K' in out, out)
 # --- the Windows notes match the code they describe -----------------------------------------------------------
 check('Windows: shared engine is really off on non-POSIX (engine.py)',
       "os.name != 'posix'" in (P / 'engine.py').read_text())
-check("Windows: setup's model-download helper still uses bin/python (guide's workaround still needed)",
-      "tmp / 'bin' / 'python'" in SETUP_SRC,
-      'fixed? then drop the Windows download workaround from docs/SETUP.md and the setup skill')
+check("Windows: setup's model-download helper uses the platform venv python (no download workaround in the docs)",
+      "tmp / 'bin' / 'python'" not in SETUP_SRC and "bk.venv_python(HOME, 'better-voice-setup-venv')" in SETUP_SRC
+      and 'snapshot_download' not in DOC)
+check('setup finds the Hermes folder from where the plugin is installed (Windows %LOCALAPPDATA%\\hermes)',
+      "HERE.parent.parent" in SETUP_SRC)
 
 print('\nALL PASS' if not fails else f'\n{fails} FAILED')
 sys.exit(1 if fails else 0)

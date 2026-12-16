@@ -110,25 +110,19 @@ which runs inside Hermes.
   **Settings → Engines → Transcribe while recording** so long takes don't wait for the whole take.
 
 **Known problems on Windows (found by reading the code, not by running it):**
-- **Setup looks in the wrong folder by default.** Hermes on Windows keeps its files in `%LOCALAPPDATA%\hermes`, but
-  setup assumes `~\.hermes` unless `HERMES_HOME` is set. Always set it first (step 1 below).
-- **The Whisper model download fails** with "Setup step failed … This usually means no internet". Setup's download
-  helper looks for `bin\python`, which is `Scripts\python.exe` on Windows. Until that is fixed, download the model
-  yourself first (step 2 below); setup then sees it and skips the download.
 - **No shared engine.** Each Hermes profile with Better Voice runs its own copy of the models (see
   [Memory](#memory-the-shared-engine-and-unload-when-idle)). One profile is fine.
 - **The Moonshine preview** (`--preview moonshine`, not the default) needs permission to create a symbolic link
   (Windows Developer Mode). Keep the default preview.
 
 **Steps** (PowerShell, on the Hermes computer):
-1. `$env:HERMES_HOME = Split-Path (hermes config path)` — the folder Hermes really uses.
-2. Download the Whisper model into the Hugging Face cache (once, 1.6 GB):
-   `py -m pip install --user "huggingface_hub>=0.24,<2"` then
-   `py -c "from huggingface_hub import snapshot_download as s; s('mobiuslabsgmbh/faster-whisper-large-v3-turbo')"`
-3. `py "$env:HERMES_HOME\plugins\better-voice\setup_runtime.py" --dry-run --language en`, then the same without
-   `--dry-run`. (`py` is the Python launcher; use `python` if you don't have it. Python 3.10 or newer.)
-4. If Hermes prints "Restart Hermes to use them" (it installs `faster-whisper` into Hermes), restart Hermes once.
-5. The Desktop step from [above](#steps-that-are-the-same-everywhere), with Ctrl+K.
+1. `$env:HERMES_HOME = Split-Path (hermes config path)` — the folder Hermes really uses (`%LOCALAPPDATA%\hermes` by
+   default). Setup also finds it on its own from where the plugin is installed; setting it just makes the paths below work.
+2. `py "$env:HERMES_HOME\plugins\better-voice\setup_runtime.py" --dry-run --language en`, then the same without
+   `--dry-run`. It downloads the Whisper model (once, 1.6 GB). (`py` is the Python launcher; use `python` if you
+   don't have it. Python 3.10 or newer.)
+3. If Hermes prints "Restart Hermes to use them" (it installs `faster-whisper` into Hermes), restart Hermes once.
+4. The Desktop step from [above](#steps-that-are-the-same-everywhere), with Ctrl+K.
 
 **Check:** `py "$env:HERMES_HOME\plugins\better-voice\setup_runtime.py" --check` (same `HERMES_HOME`) should end with
 `all checks passed`; **Last take** shows `faster-whisper`. If the text takes far longer than the estimates on an
