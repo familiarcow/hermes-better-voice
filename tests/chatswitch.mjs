@@ -79,7 +79,7 @@ eq('a detached take never sends, even back in its chat', maySend(A, A, true), fa
 // ── inline row ──
 eq('other agent without the plugin', missingText('near-bot', 'default'),
   "Better Voice isn't set up for the near-bot agent, so dictation is off in its chats.")
-eq('own gateway: plugin switched off message', missingText('default', 'default').startsWith('Better Voice is turned off on the Hermes server'), true)
+eq('own gateway: plugin switched off message', missingText('default', 'default').startsWith('Better Voice is turned off in Hermes'), true)
 eq('unknown gateway profile: server message', missingText('near-bot', '').startsWith('Better Voice is turned off'), true)
 
 // ── wiring lint: the guards that keep a failed/switched take from sending or landing in the wrong chat ──
