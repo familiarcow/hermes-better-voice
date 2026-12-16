@@ -12,3 +12,12 @@ def register(ctx):
     provider = mod.LiveWhisperProvider(ctx)
     ctx.register_transcription_provider(provider)
     ctx.on_unload(provider.close)
+
+    # The agent's steps for installing the laptop audio helper (Settings -> Set up opens a chat that names this skill).
+    skill = Path(__file__).resolve().parent / 'skills' / 'better-voice-helper' / 'SKILL.md'
+    if hasattr(ctx, 'register_skill') and skill.exists():
+        try:
+            ctx.register_skill('better-voice-helper', skill,
+                               'Set up, update, repair or remove the Better Voice audio helper on the user\'s computer.')
+        except Exception:
+            pass  # older Hermes or a name clash: dictation works regardless; Copy command still installs it
