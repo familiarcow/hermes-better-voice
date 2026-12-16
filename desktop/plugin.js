@@ -6,7 +6,9 @@
  *  - Enter while a take is recording/transcribing queues the send until the last take for that composer lands
  *    (Escape or the toast's Cancel unqueues). Sends go to the take's own chat only: by clicking that composer's own
  *    Send button (text + attachments, the app clears the draft) when it is visible, idle and enabled, else through
- *    host.composer.submit (text only; attachments stay in the composer).
+ *    host.composer.submit (text only; attachments stay in the composer). An auto-send that was scheduled when you
+ *    switched chats still goes, on schedule, to its own chat (visible surface → composer.submit, else that chat's
+ *    backend: host.requestProfile 'prompt.submit' queued); a compact row in the focused composer can cancel it.
  *  - Hold-to-talk trigger (default SPACE): Space = empty composer 250 ms / with text 350 ms (adjustable); another key
  *    (right ⌥/⌘/⌃, F-keys…) or a mouse button (middle/back/forward) = hold for the hold delay, release to stop. The
  *    trigger only fires in a composer (keys: the focused editor; mouse: over the input box). An optional second
@@ -820,7 +822,98 @@ export function takeFate(t, focused, gone = false) {
   return 'keep'
 }
 // A send (auto-send or queued Enter) only ever goes into the chat that is focused now, never for a detached take.
+// (A scheduled auto-send whose chat lost focus goes through deliverAway instead: addressed to its own chat only.)
 export const maySend = (chat, focused, detached = false) => !detached && sameChat(chat, focused)
+
+// ── send after a chat switch ("send away") ──
+// A take whose auto-send was scheduled (countdown running, or transcribing with auto-send on) keeps its schedule
+// after a chat switch and is sent to the chat it was dictated in, never to the chat on screen.
+// The message = that chat's draft + dictation that landed while away (not in the draft: its composer is unmounted).
+export const joinDraft = (draft, extra = []) =>
+  [String(draft || '').replace(/\s+$/, ''), ...extra.map(s => String(s || '').trim())].filter(s => s.trim()).join('\n\n')
+// The route (host.profileRoutes() entry) that owns a chat, from its owner ({ connectionId, profile }) at take start.
+export function routeFor(routes, owner) {
+  if (!owner?.connectionId || !Array.isArray(routes)) return null
+  const hit = routes.filter(r => r && r.connectionId === owner.connectionId && r.profile === owner.profile)
+  return hit.length === 1 ? hit[0] : null // ambiguous or gone: never guess a backend
+}
+export const SESSION_BUSY = /session[ _]busy|\b4009\b/i // the settle race (submit.ts:279); 'queued' sends otherwise queue
+export const AWAY_BUSY_MS = 120_000
+// One send to a chat that is not focused. job: { addr (runtime id), stored, owner, extra: [text], mustInclude }.
+// io: { getDraft(id), submitVisible(id, text) → bool, clearVisible(id), route(owner) → route|null,
+//       request(route, method, params), now(), sleep(ms) }.
+// → { how: 'visible' | 'gateway' | 'empty' | 'fallback', base, why }
+//   visible:  a mounted surface shows that chat (e.g. a tile side by side): host.composer.submit, as if Enter
+//   gateway:  host.requestProfile(route, 'prompt.submit', { queued: true }): runs after a reply in progress, never
+//             interrupts it (Hermes' queue-drain semantics, use-prompt-actions/submit.ts:1382-1387)
+//   fallback: nothing sent; the text stays in (or lands in) that chat's draft
+export async function deliverAway(job, io) {
+  const id = job.stored || job.addr
+  if (!id) return { how: 'fallback', why: 'no-session' }
+  let draft = null
+  try {
+    draft = await io.getDraft(id)
+  } catch {
+    draft = null
+  }
+  const extra = job.extra || []
+  if (typeof draft !== 'string' && !extra.length) return { how: 'fallback', why: 'no-draft' }
+  const base = typeof draft === 'string' ? draft : ''
+  // the stash lags the editor: never send something other than what was dictated (the newest text must be there)
+  const must = String(job.mustInclude || '').trim()
+  if (must && !base.includes(must) && !extra.some(x => String(x).includes(must))) return { how: 'fallback', why: 'stale-draft' }
+  const text = joinDraft(base, extra)
+  if (!text.trim()) return { how: 'empty', base }
+  let shown = false
+  try {
+    shown = io.submitVisible(id, text) === true
+  } catch {
+    shown = false
+  }
+  if (shown) {
+    try {
+      await io.clearVisible(id)
+    } catch {
+      /* sent; the draft stays */
+    }
+    return { how: 'visible', base }
+  }
+  if (!job.addr) return { how: 'fallback', why: 'no-runtime' }
+  let route = null
+  try {
+    route = await io.route(job.owner)
+  } catch {
+    route = null
+  }
+  if (!route) return { how: 'fallback', why: 'no-route' }
+  const deadline = io.now() + (job.busyMs ?? AWAY_BUSY_MS)
+  for (;;) {
+    try {
+      await io.request(route, 'prompt.submit', { session_id: job.addr, text, queued: true })
+      return { how: 'gateway', base }
+    } catch (e) {
+      const why = String(e?.message || e)
+      // no answer in time: it may have been taken. Never resend (a duplicate turn); say so instead
+      if (/timed? ?out/i.test(why)) return { how: 'unknown', base, why }
+      if (!SESSION_BUSY.test(why) || io.now() >= deadline) return { how: 'fallback', why }
+      await io.sleep(1000) // still settling the last turn: Hermes' own clients retry the same way
+    }
+  }
+}
+// What an auto-send countdown does when it reaches 0. cd: its chat; focused: the chat on screen.
+// 'hold' (recording in this chat's composer area: wait for the stop) | 'wait' (a later take for that chat is still
+// landing) | 'away' (send to its own chat: deliverAway) | 'here' (send in the focused chat's composer: sendNow).
+// A chat switch never turns a scheduled send into one for the newly focused chat: only sameChat → 'here'.
+export function fireAction(cd, focused, { recording = false, pending = 0 } = {}) {
+  const away = !sameChat(cd, focused)
+  if (!away && recording) return 'hold'
+  if (away && pending) return 'wait'
+  return away ? 'away' : 'here'
+}
+export const awayMissText = (title, unknown = false) =>
+  unknown
+    ? `Your message to ${title || 'that chat'} may not have been sent — Hermes didn't answer. Check that chat`
+    : `Your message to ${title || 'that chat'} wasn't sent — it's in that chat's draft`
 // Inline row text for an agent whose gateway has no better-voice routes.
 export function missingText(profile, gatewayProfile) {
   if (profile && gatewayProfile && profile !== gatewayProfile)
@@ -859,6 +952,10 @@ export default {
       return { key: scopeKeyOf(o?.connectionId || rd(host.state?.connectionId, ''), profile), profile }
     }
     const chatNow = () => ({ stored: rd(host.state?.focusedStoredSessionId), addr: rd(host.state?.focusedSessionId) })
+    const ownerNow = () => {
+      const o = rd(host.state?.focusedSessionOwner)
+      return o?.connectionId ? { connectionId: String(o.connectionId), profile: String(o.profile || '') } : null
+    }
     const health = scopeHealth()
     const notices = new Map() // scope key -> inline row text (a take that could not start); missing routes are derived
     const noticeOff = new Set() // scope keys whose row was dismissed (this app session)
@@ -1468,6 +1565,7 @@ export default {
         addr,
         stored,
         scope: scopeNow().key, // its backend: network calls pause while another agent's chat is focused
+        owner: ownerNow(), // { connectionId, profile } of its chat: where a send after a chat switch goes
         t0: Date.now(),
         pcm: new Int16Array(16000 * 30),
         n: 0,
@@ -2057,31 +2155,50 @@ export default {
       if (!cd) return false
       countdowns.delete(key)
       cd.stop?.()
+      unpark(cd.extra.splice(0), false) // dictation parked for a send away lands in its chat's draft instead
+      syncLeases()
       notify()
       return true
     }
     const cancelAllCountdowns = () => {
       for (const key of [...countdowns.keys()]) cancelCountdown(key)
     }
-    const startCountdown = (target, addr, stored) => {
+    // t: the take that just landed (its chat's owner + the text the draft must still hold when sent away)
+    const startCountdown = (target, addr, stored, t = null) => {
       const key = sendKey(target, addr)
       const old = countdowns.get(key)
       if (old) old.stop?.()
-      const cd = { key, target, addr, stored, left: P().autoSendDelaySec, stop: null, tick: Date.now() }
+      const cd = {
+        key,
+        target,
+        addr,
+        stored,
+        owner: t?.owner ?? old?.owner ?? null,
+        extra: old?.extra || [], // takes that landed while away: not in the (unmounted) draft, sent with it
+        mustInclude: t?.text ?? old?.mustInclude ?? '',
+        left: P().autoSendDelaySec,
+        stop: null,
+        tick: Date.now()
+      }
       countdowns.set(key, cd)
       ensureSendLoop()
+      syncLeases()
       notify()
       const step = () => {
         cd.stop = null
         if (disposed || countdowns.get(key) !== cd) return
         if (cd.left <= 0) {
-          if (S.recording || starting) {
-            // recording in another chat: hold the send until the user stops
+          const act = fireAction(cd, chatNow(), { recording: !!(S.recording || starting), pending: pendingFor(target, addr).length })
+          if (act === 'hold' || act === 'wait') {
+            // hold: recording in another chat, send when the user stops. wait: a later take for that (away) chat is
+            // still transcribing; it restarts this countdown when it lands
             cd.stop = ctx.setTimeout(step, 500)
             return
           }
           countdowns.delete(key)
           notify() // drop the ring row
+          if (act === 'away') return sendAway(cd) // its chat lost focus: send to it, never the chat on screen
+          unpark(cd.extra.splice(0), true) // back in that chat before the switch check ran: land them first
           if (pendingFor(target, addr).length) return
           sendNow(target, addr, stored)
           return
@@ -2094,6 +2211,166 @@ export default {
       step()
     }
 
+    // ── send away: a scheduled auto-send whose chat lost focus still goes, on schedule, to that chat ──
+    // Paths (deliverAway): a visible surface showing that chat → host.composer.submit; else Hermes' own
+    // prompt.submit on the chat's backend (host.requestProfile, route from host.profileRoutes) with queued: true;
+    // else the text stays in that chat's draft and ONE inline row says so.
+    const routes = new Map() // owner key -> Promise<route|null>
+    const awayRoute = owner => {
+      if (!owner?.connectionId || typeof host.profileRoutes !== 'function' || typeof host.requestProfile !== 'function')
+        return Promise.resolve(null)
+      const k = `${owner.connectionId}|${owner.profile}`
+      if (!routes.has(k)) {
+        const p = Promise.resolve()
+          .then(() => host.profileRoutes(owner.connectionId))
+          .then(list => routeFor(list, owner))
+          .catch(() => null)
+        routes.set(k, p)
+        p.then(r => {
+          if (!r) routes.delete(k) // not found (yet): ask again next time
+        })
+      }
+      return routes.get(k)
+    }
+    const awayIo = {
+      getDraft: id => host.composer.getDraft(id),
+      submitVisible: (id, text) => host.composer.submit(id, text),
+      clearVisible: id => host.composer.setDraft(id, ''), // submit() leaves the draft in place
+      route: awayRoute,
+      request: (route, method, params) => host.requestProfile(route, method, params),
+      now: () => Date.now(),
+      sleep
+    }
+    // the chat's title for the rows (session.title, read-only); '' until it answers
+    const titles = new Map() // runtime id -> title
+    const titleOf = c => (c?.addr && titles.get(c.addr)) || 'another chat'
+    const fetchTitle = (addr, owner) => {
+      if (!addr || titles.has(addr)) return
+      titles.set(addr, '')
+      awayRoute(owner)
+        .then(r => (r ? host.requestProfile(r, 'session.title', { session_id: addr }) : null))
+        .then(res => {
+          const title = String(res?.title || '').trim()
+          if (title && !disposed) {
+            titles.set(addr, title)
+            notify()
+          }
+        })
+        .catch(() => {})
+    }
+    // Keep each away chat's backend socket (and so its runtime session) alive until its send is done
+    // (host.retainProfile, sdk/index.ts:1295-1318: a non-retained secondary socket reaps the session → 4001).
+    const leases = new Map() // runtime id -> { release, dead }
+    const inFlight = new Map() // runtime id -> owner: away sends on the wire
+    const syncLeases = () => {
+      const now = chatNow()
+      const want = new Map(inFlight)
+      for (const cd of countdowns.values()) if (cd.addr && !sameChat(cd, now)) want.set(cd.addr, cd.owner)
+      for (const t of S.takes) if (t.away && !t.aborted && t.addr && !sameChat(t, now)) want.set(t.addr, t.owner)
+      for (const [addr, owner] of want) {
+        fetchTitle(addr, owner)
+        if (leases.has(addr) || !owner || typeof host.retainProfile !== 'function') continue
+        const l = { release: null, dead: false }
+        leases.set(addr, l)
+        awayRoute(owner)
+          .then(r => (r ? host.retainProfile(r) : null))
+          .then(rel => {
+            if (typeof rel !== 'function') return
+            if (l.dead) rel()
+            else l.release = rel
+          })
+          .catch(() => {})
+      }
+      for (const [addr, l] of [...leases]) {
+        if (want.has(addr) && !disposed) continue
+        l.dead = true
+        leases.delete(addr)
+        try {
+          l.release?.()
+        } catch {
+          /* already released */
+        }
+      }
+    }
+    // takes parked in an away countdown go back into the landing queue (by address: their chat's draft only).
+    // armed: still auto-sent when they land (the user is back in that chat); otherwise never sent.
+    const unpark = (list, armed) => {
+      if (!list.length) return
+      for (const t of list) {
+        t.state = 'ready'
+        t.outcome = undefined
+        t.detached = true
+        t.away = armed
+        t.tries = 0
+        S.takes.push(t)
+      }
+      drain()
+    }
+    // a dictation that lands while its chat is away and unmounted: carried by that chat's countdown, not the draft
+    const parkAway = t => {
+      t.state = 'inserted'
+      t.outcome = 'away' // not 'inserted': a queued Enter-send must not fire on it
+      startCountdown(t.target, t.addr, t.stored, t)
+      countdowns.get(sendKey(t.target, t.addr))?.extra.push(t)
+    }
+    // ONE inline row (latest wins) when a send away could not happen; cleared on return to that chat
+    let awayMiss = null // { text, stored, addr }
+    // a gateway send leaves the old text in that chat's stashed draft (setDraft can't reach an unmounted
+    // composer): clear it when the chat is opened again, only if it still holds exactly what was sent
+    const sentDrafts = new Map() // stored||addr -> { stored, addr, base }
+    const clearReturned = async e => {
+      const id = e.stored || e.addr
+      for (let i = 0; i < 16 && !disposed; i++) {
+        await sleep(250)
+        if (!sameChat(e, chatNow())) return
+        let d = null
+        try {
+          d = await host.composer.getDraft(id)
+        } catch {
+          d = null
+        }
+        if (typeof d !== 'string') continue
+        if (d.trim() !== e.base.trim()) return // the user changed it, or it was already cleared: leave it
+        try {
+          if (await host.composer.setDraft(id, '')) return
+        } catch {
+          /* composer not mounted yet */
+        }
+      }
+    }
+    const sendAway = async cd => {
+      if (sending.has(cd.key)) return
+      sending.add(cd.key)
+      const extra = cd.extra.splice(0)
+      if (cd.addr) inFlight.set(cd.addr, cd.owner)
+      let r
+      try {
+        r = await deliverAway(
+          { addr: cd.addr, stored: cd.stored, owner: cd.owner, extra: extra.map(t => t.text), mustInclude: cd.mustInclude },
+          awayIo
+        )
+      } catch (e) {
+        r = { how: 'fallback', why: String(e?.message || e) }
+      } finally {
+        sending.delete(cd.key)
+        if (cd.addr) inFlight.delete(cd.addr)
+      }
+      if (disposed) return
+      if (r.how === 'visible' || r.how === 'gateway') {
+        for (const t of extra) forScope(t, () => api(`/takes/${t.id}/ack`, { method: 'POST' }).catch(() => {}))
+        if (r.how === 'gateway' && r.base.trim()) {
+          const e = { stored: cd.stored, addr: cd.addr, base: r.base }
+          sentDrafts.set(cd.stored || cd.addr, e)
+          if (sameChat(e, chatNow())) clearReturned(e) // already back in that chat
+        }
+      } else if (r.how !== 'empty') {
+        unpark(extra, false) // never lose text: it lands in that chat's draft when it is open
+        awayMiss = { text: awayMissText(titleOf(cd), r.how === 'unknown'), stored: cd.stored, addr: cd.addr }
+      }
+      syncLeases()
+      notify()
+    }
+
     // after each drain pass: fire queued sends whose last take landed, then arm auto-send
     const afterInserts = () => {
       const list = justInserted
@@ -2102,12 +2379,14 @@ export default {
       if (!P().autoSend || disposed) return
       const seen = new Set()
       for (const t of list) {
-        if (t.restored || t.edited || t.detached) continue // restored, in-place replacements, other chat: never auto-sent
+        // restored, in-place replacements, other chat: never auto-sent — unless its send was already scheduled
+        // when the chat switched (t.away)
+        if (t.restored || t.edited || (t.detached && !t.away)) continue
         const key = sendKey(t.target, t.addr)
         if (seen.has(key) || queues.has(key) || sending.has(key)) continue
         seen.add(key)
         if (pendingFor(t.target, t.addr).length) continue // not the last take for this composer
-        startCountdown(t.target, t.addr, t.stored)
+        startCountdown(t.target, t.addr, t.stored, t)
       }
     }
 
@@ -2381,6 +2660,12 @@ export default {
         forScope(t, () => api(`/takes/${t.id}/ack`, { method: 'POST' }).catch(() => {}))
         return true
       }
+      if (t.away && P().autoSend && !sameChat(t, chatNow())) {
+        // its send was scheduled when the chat switched and that chat's composer isn't on screen: the text rides
+        // with the countdown (sent with the draft; acked once sent). A failed send lands it in the draft instead.
+        parkAway(t)
+        return true
+      }
       if (++t.tries > 300) {
         try {
           await ctx.os.writeClipboard(t.text)
@@ -2563,9 +2848,10 @@ export default {
     }, 60_000)
 
     // ── chat switching: a take belongs to the chat it started in ──
-    // recording → discarded (nothing sent or inserted); transcribing / landing → detached: never sent, inserted only
-    // into its own chat's draft (by address; it waits there until that chat is open, then the clipboard fallback);
-    // auto-send countdowns and queued sends for the old chat are cancelled.
+    // recording → discarded (nothing sent or inserted); transcribing / landing → detached: inserted only into its
+    // own chat's draft (by address; it waits there until that chat is open, then the clipboard fallback). With
+    // auto-send on, a detached take stays armed (t.away) and an auto-send countdown keeps running: both are sent,
+    // on schedule, to their own chat (sendAway), never to the newly focused one. Queued Enter-sends are cancelled.
     let chatSeen = chatNow()
     let chatTimer = 0
     // the composer the focused chat is typed in: its tile when one is open, else the primary composer
@@ -2593,11 +2879,33 @@ export default {
           changed = true
         } else if (fate === 'detach' && !t.detached) {
           t.detached = true
+          // auto-send was armed for it: it still goes to its own chat once it lands (Tyler, send-after-switch)
+          t.away = !!P().autoSend && !t.restored && !t.edited
           changed = true
         }
       }
       for (const [key, q] of [...queues]) if (!maySend(q.carrier, now, q.carrier.detached)) unqueue(key)
-      for (const cd of [...countdowns.values()]) if (!maySend(cd, now)) cancelCountdown(cd.key)
+      for (const cd of [...countdowns.values()]) {
+        if (sameChat(cd, now)) {
+          // back in that chat before it fired: dictation parked for it lands in the composer and the countdown
+          // restarts when it does (as for any newly landed take)
+          if (cd.extra.length) unpark(cd.extra.splice(0), true)
+        } else if (!cd.addr && !cd.stored) {
+          // a fresh draft has no session a send could address: cancel, and say where the text is
+          cancelCountdown(cd.key)
+          awayMiss = { text: awayMissText('the new chat'), stored: null, addr: null }
+        }
+        // otherwise it keeps its schedule and is sent to its own chat (step → sendAway)
+      }
+      if (moved) {
+        if (awayMiss && (awayMiss.stored || awayMiss.addr) && sameChat(awayMiss, now)) awayMiss = null // there now
+        for (const [k, e] of [...sentDrafts]) {
+          if (!sameChat(e, now)) continue
+          sentDrafts.delete(k)
+          clearReturned(e)
+        }
+      }
+      syncLeases()
       if (changed) drain()
       if (changed || moved) notify()
     }
@@ -3085,8 +3393,9 @@ export default {
             children: allRows.map(r => r.el)
           })
         : null
+      const focusedChat = chatNow()
       const sendRows = target
-        ? [...countdowns.values()].filter(cd => cd.target === target).map(cd => {
+        ? [...countdowns.values()].filter(cd => cd.target === target && sameChat(cd, focusedChat)).map(cd => {
             // sends after delay+1 ticks of the countdown loop; fill the bottom bar over exactly that time
             const total = P().autoSendDelaySec + 1
             const lin = Math.max(0, Math.min(1, (P().autoSendDelaySec - cd.left + (Date.now() - cd.tick) / 1000) / total))
@@ -3121,6 +3430,97 @@ export default {
             })
           })
         : []
+      // sends scheduled for chats that are not focused: one compact row each (chat title, countdown, ✕), shown in the
+      // focused composer only. A dictation still transcribing for such a chat shows "after transcribing".
+      const onFocused = !!target && target === focusedTarget()
+      const awayRows = []
+      if (onFocused) {
+        const xBtn = (label, onClick) =>
+          jsx('button', {
+            key: 'c',
+            type: 'button',
+            'aria-label': label,
+            title: label,
+            className: 'pointer-events-auto -mr-1 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground hover:bg-foreground/10 hover:text-foreground',
+            style: { pointerEvents: 'auto' },
+            onPointerDown: e => e.stopPropagation(),
+            onMouseDown: e => e.stopPropagation(),
+            onClick: e => {
+              e.preventDefault()
+              e.stopPropagation()
+              onClick()
+              notify()
+            },
+            children: jsx(XIcon, {})
+          })
+        const awayRow = (key, chat, when, onCancel) =>
+          jsxs('div', {
+            key,
+            role: 'status',
+            className: 'lw-row lw-rw mr-10 mb-2 flex items-center gap-2 rounded-xl border border-border/55 bg-muted/55 px-3 py-1.5 text-xs text-muted-foreground',
+            children: [
+              jsxs('span', { key: 't', className: 'min-w-0 flex-1 truncate', children: ['Sending to ', jsx('span', { className: 'font-medium text-foreground/85', children: titleOf(chat) }, 'n')] }),
+              jsx('span', { key: 'w', className: 'shrink-0 font-mono text-[0.6875rem] text-muted-foreground/70', children: when }),
+              xBtn('Cancel this send (the text stays in that chat’s draft)', onCancel)
+            ]
+          })
+        const rowFor = new Set()
+        for (const cd of countdowns.values()) {
+          if (sameChat(cd, focusedChat)) continue
+          rowFor.add(cd.key)
+          awayRows.push(awayRow('away-' + cd.key, cd, `${Math.max(0, cd.left)}s`, () => cancelCountdown(cd.key)))
+        }
+        for (const t of S.takes) {
+          if (!t.away || t.aborted || sameChat(t, focusedChat) || !PENDING.has(t.state)) continue
+          const key = sendKey(t.target, t.addr)
+          if (rowFor.has(key)) continue
+          rowFor.add(key)
+          awayRows.push(
+            awayRow('away-' + key, t, 'after transcribing', () => {
+              // disarm every armed take for that chat: they still land in its draft, never sent
+              for (const x of S.takes) if (x.away && sendKey(x.target, x.addr) === key) x.away = false
+              syncLeases()
+            })
+          )
+        }
+        if (awayMiss) {
+          const miss = awayMiss
+          const canOpen = !!miss.stored && typeof host.openSession === 'function'
+          awayRows.push(
+            jsxs('div', {
+              key: 'away-miss',
+              role: 'status',
+              className: 'lw-row mr-10 mb-2 flex items-start gap-2 rounded-xl border border-border/55 bg-muted/55 px-3 py-2 text-xs text-muted-foreground',
+              children: [
+                jsx('span', { key: 't', className: 'min-w-0 flex-1', children: miss.text }),
+                canOpen
+                  ? jsx('button', {
+                      key: 'o',
+                      type: 'button',
+                      className: 'lw-acc pointer-events-auto shrink-0 cursor-pointer font-medium hover:underline',
+                      style: { pointerEvents: 'auto' },
+                      onPointerDown: e => e.stopPropagation(),
+                      onMouseDown: e => e.stopPropagation(),
+                      onClick: e => {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        awayMiss = null
+                        notify()
+                        Promise.resolve()
+                          .then(() => host.openSession(miss.stored))
+                          .catch(() => {})
+                      },
+                      children: 'Open chat'
+                    })
+                  : null,
+                xBtn('Dismiss', () => {
+                  awayMiss = null
+                })
+              ]
+            })
+          )
+        }
+      }
       // one inline row for the focused chat's agent: its gateway has no better-voice routes, or a take could not start
       const sc = scopeNow()
       const note = S.serverOff && !S.healthy ? missingText(sc.profile, rd(host.state?.gatewayProfile, '')) : notices.get(sc.key)
@@ -3153,7 +3553,7 @@ export default {
               ]
             })
           : null
-      return jsx('div', { ref, 'data-lw-bar': '', style: { display: 'contents' }, children: [offRow, bar, ...sendRows] })
+      return jsx('div', { ref, 'data-lw-bar': '', style: { display: 'contents' }, children: [offRow, bar, ...sendRows, ...awayRows] })
     }
     ctx.register({ id: 'bar', area: 'composer.top', order: 0, render: () => jsx(VoiceBar, {}) })
 
