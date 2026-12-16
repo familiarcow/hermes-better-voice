@@ -223,6 +223,20 @@ def _ert():
     return rt
 
 
+def _pick(kind):
+    """The engine pick for kind ('preview' | 'final'): this profile's own (Settings), else the one setup recorded
+    with the engine install this profile uses (a second profile that never chose gets the machine's engines, not the
+    pre-registry defaults). Engine picks only: nothing else is read from another runtime dir."""
+    bk = _backends()
+    rt = _rt()
+    p = (bk.read_manifest(rt).get('profile') or {}).get(kind)
+    if not p:
+        ert = _ert()
+        if ert != rt:
+            p = (bk.read_manifest(ert).get('profile') or {}).get(kind)
+    return p if isinstance(p, dict) else {}
+
+
 def _run_dir():
     """The shared engine's socket dir (0700), one per user for every profile: run/ in the Hermes root's runtime dir,
     i.e. ~/.hermes/better-voice/run, or ~/.hermes/live-whisper/run on a pre-rename install. (Never a new
@@ -285,11 +299,11 @@ def _preview_choice():
     """(backend, model) for the live preview, or ('none', None).
 
     Priority: stt.better_voice.preview_backend (or preview_engine) > the older preview_model: small|medium|none
-    (= Moonshine at that size, or off) > the profile setup wrote to $RT/backends.json > Moonshine small (the
+    (= Moonshine at that size, or off) > the profile setup wrote to $RT/backends.json (see _pick) > Moonshine small (the
     pre-registry default). Only installed engines are used; a configured one that is missing falls through."""
     try:
         bk = _backends()
-        rt, ert = _rt(), _ert()
+        ert = _ert()
         s = _bv_cfg()
         b = _cfg_str(s, 'preview_backend', 'preview_engine')
         m = _cfg_str(s, 'preview_model')
@@ -303,7 +317,7 @@ def _preview_choice():
                 _warn_once('stt.better_voice.preview_backend=%r is not a known engine; using auto', b)
         elif m in bk.PREVIEW['moonshine']['models']:
             cands.append(('moonshine', m))
-        prof = (bk.read_manifest(rt).get('profile') or {}).get('preview') or {}
+        prof = _pick('preview')
         if prof.get('backend') == 'none' and not cands:
             return ('none', None)
         if prof.get('backend') in bk.PREVIEW:
@@ -405,14 +419,14 @@ def _fw_available():
 def _final_chain(model=None, prompt=None, language=None):
     """Ordered [(backend, model)] for one final pass: the chosen engine first, then in-process faster-whisper as the
     fallback. Priority: per-take model > stt.better_voice.final_backend/final_model > the profile setup wrote to
-    $RT/backends.json > faster-whisper (exactly the pre-registry behaviour when there is no manifest)."""
+    $RT/backends.json (see _pick) > faster-whisper (exactly the pre-registry behaviour when there is no manifest)."""
     bk = _backends()
-    rt, ert = _rt(), _ert()
+    ert = _ert()
     s = _bv_cfg()
     b = _cfg_str(s, 'final_backend', 'final_engine')
     fm = _cfg_str(s, 'final_model')
     want = model or (None if fm == 'auto' else fm)
-    prof = (bk.read_manifest(rt).get('profile') or {}).get('final') or {}
+    prof = _pick('final')
     order = []
     if b != 'auto':
         if b in bk.FINAL:
