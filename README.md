@@ -202,12 +202,9 @@ bash ~/.hermes/desktop-plugins/better-voice/helper/uninstall.sh
 ```
 
 Or by hand:
-
-```bash
-launchctl bootout gui/$(id -u)/com.familiarcow.better-voice-helper
-rm ~/Library/LaunchAgents/com.familiarcow.better-voice-helper.plist
-rm -r ~/Library/Application\ Support/Better\ Voice/helper
-```
+1. Run `launchctl bootout gui/$(id -u)/com.familiarcow.better-voice-helper`.
+2. Delete `~/Library/LaunchAgents/com.familiarcow.better-voice-helper.plist`.
+3. Delete the `~/Library/Application Support/Better Voice/helper` folder.
 
 If the helper hears nothing from Better Voice for 30 days, it removes itself.
 

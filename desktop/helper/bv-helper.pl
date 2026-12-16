@@ -57,7 +57,11 @@ sub osa {
     my ($script) = @_;
     my $pid = open(my $fh, '-|');
     return undef unless defined $pid;
-    if (!$pid) { open(STDERR, '>', '/dev/null'); exec('/usr/bin/osascript', '-e', $script) or POSIX::_exit(127) }
+    if (!$pid) {
+        open(STDERR, '>', '/dev/null');
+        my @argv = ('/usr/bin/osascript', '-e', $script);
+        exec { $argv[0] } @argv or POSIX::_exit(127);   # program + argv list: never through a shell
+    }
     local $/;
     my $out = <$fh>;
     close $fh;
@@ -311,7 +315,8 @@ sub self_remove {
         $ENV{BV_HELPER_LABEL} = $opt{label};
         $ENV{BV_HELPER_PORT} = $opt{port};
         $ENV{BV_HELPER_DIR} = $DIR;
-        exec('/bin/bash', $un, '--self') or POSIX::_exit(1);
+        my @argv = ('/bin/bash', $un, '--self');
+        exec { $argv[0] } @argv or POSIX::_exit(1);
     }
     sleep 60;   # uninstall.sh boots this job out; don't exit early (KeepAlive would restart us)
     exit 0;

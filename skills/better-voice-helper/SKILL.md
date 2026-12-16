@@ -8,7 +8,7 @@ description: Use when the user asks to set up, update, repair or remove the Bett
 Better Voice can turn other audio down while the user dictates. When Hermes (the gateway) runs on a different
 computer from the one the user sits at, that computer needs a small helper: a Perl script run as a LaunchAgent,
 listening on 127.0.0.1:47821 only. It ships inside the Better Voice desktop plugin; installing it copies files and
-loads a LaunchAgent. It doesn't need sudo or downloads.
+loads a LaunchAgent, as the normal user. It needs no administrator rights and downloads nothing.
 
 The user's request comes from Better Voice's settings and contains the exact command. It looks like:
 
@@ -28,7 +28,8 @@ The user's request comes from Better Voice's settings and contains the exact com
 
 ## Steps
 1. Check it's a Mac: `uname -s` must print `Darwin`. If not, stop: the helper is macOS only.
-2. Run the command from the request exactly as given. Don't add `sudo`, change the path, or fetch anything.
+2. Run the command from the request exactly as given, as the normal user. Don't elevate privileges, change the
+   path, or fetch anything. `install.sh` refuses to run as root.
    - If the script isn't at that path, find the installed plugin's copy:
      `ls -d ~/.hermes/desktop-plugins/*/helper 2>/dev/null`. Run the same script name from the folder whose
      `install.sh` exists.
