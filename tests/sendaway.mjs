@@ -164,12 +164,14 @@ eq('fallback row text without a title', awayMissText(''), "Your message to that 
 
 // ── wiring lint ──
 const has = (name, re) => eq(`wiring: ${name}`, re.test(orig), true)
-has('countdown at 0 asks fireAction, away → sendAway', /fireAction\(cd, chatNow\(\)[\s\S]{0,600}if \(act === 'away'\) return sendAway\(cd\)/)
+has('countdown at 0 asks fireAction, away → sendAway', /fireAction\(cd, chatNow\(\)[\s\S]{0,1200}if \(act === 'away'\) return sendAway\(cd\)/)
 has('chat switch no longer cancels countdowns of the old chat', /otherwise it keeps its schedule and is sent to its own chat/)
 eq('wiring: no countdown cancel on !maySend', /if \(!maySend\(cd, now\)\) cancelCountdown/.test(orig), false)
-has('switch keeps a transcribing take armed only when auto-send is on', /t\.away = !!P\(\)\.autoSend && !t\.restored && !t\.edited/)
+has('switch keeps a transcribing take armed only when auto-send is on', /t\.away = autoOn\(t\) && !t\.restored && !t\.edited/)
+// (hands-free) push-to-talk takes still follow the Auto-send setting; hands-free takes their own pause
+has('autoOn: push-to-talk = Auto-send', /const autoOn = t => \(t\.hf \? [^:]+: !!P\(\)\.autoSend\)/)
 has('armed away takes are auto-sent when they land', /t\.restored \|\| t\.edited \|\| \(t\.detached && !t\.away\)\) continue/)
-has('unmounted away take parks on its countdown', /if \(t\.away && P\(\)\.autoSend && !sameChat\(t, chatNow\(\)\)\) \{[\s\S]{0,300}parkAway\(t\)/)
+has('unmounted away take parks on its countdown', /if \(t\.away && autoOn\(t\) && !sameChat\(t, chatNow\(\)\)\) \{[\s\S]{0,300}parkAway\(t\)/)
 has('cancel while away: ✕ cancels the countdown', /awayRow\('away-' \+ cd\.key, cd, [\s\S]{0,80}\(\) => cancelCountdown\(cd\.key\)\)/)
 has('cancel puts parked dictation back into its draft (unsent)', /const cancelCountdown = key => \{[\s\S]{0,200}unpark\(cd\.extra\.splice\(0\), false\)/)
 has('failed away send: text back to the draft + one row', /unpark\(extra, false\)[\s\S]{0,120}awayMiss = \{ text: awayMissText/)
