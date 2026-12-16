@@ -199,6 +199,23 @@ pids += [int(p.communicate(timeout=30)[0].strip() or 0) for p in ext]
 check('lock race: all 13 clients reached the same daemon', len(set(pids)) == 1 and len(pids) == 13 and not errs, f'{set(pids)} {errs[:2]}')
 check('lock race: exactly one daemon process for that run dir', len(daemons_for(RUN2)) == 1, str(daemons_for(RUN2)))
 
+# ---- 2b. updated plugin code: a client with a different code tag retires the old daemon and starts its own ----
+RUN3 = TMP / 'r3'
+OLDDIR = TMP / 'oldcode'
+OLDDIR.mkdir()
+(OLDDIR / 'shared_engine.py').write_text((P / 'shared_engine.py').read_text() + '\n# older build\n')
+ospec = importlib.util.spec_from_file_location('_bv_se_old', OLDDIR / 'shared_engine.py')
+old_se = importlib.util.module_from_spec(ospec); ospec.loader.exec_module(old_se)
+held = old_se.open_proc('final', RUN3, [sys.executable, '-I', FW, 'final'])    # an old-code client keeps a model loaded
+next(iter(held.stdout))
+old_pid = held.pid
+s3, rf3, rep3 = se.connect(RUN3, {'op': 'ping'})
+s3.close()
+check('different code: the new client gets a fresh daemon', rep3['pid'] != old_pid and daemon_alive(old_pid), f'{old_pid} -> {rep3["pid"]}')
+held.terminate()
+check('the retired daemon exits once its last connection is gone', wait(lambda: not daemon_alive(old_pid), 6))
+check('the new daemon keeps serving', (se.ping(RUN3) or {}).get('pid') == rep3['pid'])
+
 # ---- 3. this process as profile C: crash restart, worker crash, hang, idle unload on a fake clock, setting ----
 HC = ROOT / 'profiles' / 'c'
 HC.mkdir(parents=True)
@@ -386,7 +403,7 @@ mp['profile']['final'] = {'backend': 'faster-whisper', 'model': 'small'}
 (m._rt() / 'backends.json').write_text(json.dumps(mp))
 check("_pick: the profile's own choice wins", m._pick('final') == {'backend': 'faster-whisper', 'model': 'small'})
 
-for pid in daemons_for(RUN) + daemons_for(RUN2):
+for pid in daemons_for(RUN) + daemons_for(RUN2) + daemons_for(RUN3):
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError:
