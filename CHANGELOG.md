@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (feat-anim)
+- **Text animations (Settings → Text → Animations, on by default):** each new live-preview word fades in from the accent colour (300 ms, slight blur, a batch ripples in left to right); words already shown never replay, only the changed tail does. Text that lands in the composer glows in the accent and fades to normal over about 800 ms. This uses the CSS Custom Highlight API, so the editor's text, caret and undo are never touched. Dictation rows slide in and fade out (150 ms), so the preview row cross-fades into the landed text. Everything is off under `prefers-reduced-motion`.
+- New test: `tests/anim.mjs`.
+
 ## Unreleased (lower-audio)
 - **Lower other audio while dictating (macOS, off by default):** other sound drops to a level you choose (0–50% *of the current volume*, 25% by default, never louder) just after the start beep, and comes back just before the stop beep. Esc, cancel and a lost microphone restore it too. A 3-second lease renewed every second, a crash-restore state file and "your own volume change wins" keep it from getting stuck low.
 - **Same computer:** the plugin's own gateway routes (`/duck/hold`, `/duck/release`, `/duck/status`) set the volume with `osascript`; nothing to install.

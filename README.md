@@ -144,6 +144,7 @@ Open **Settings → Plugins → Better Voice** (or `⌘K` → **Better Voice: se
 
 - **Trigger:** hold-to-talk key or mouse button (default `Space`), plus hold delay.
 - **Feedback:** start/stop sound (`Off`, `Soft sub` default, or `Marimba` with preview), live preview on/off.
+- **Animations** (on by default, Text section): new live words fade in from your accent colour, dictated text glows briefly where it lands in the composer, and dictation rows slide in and out. Always off when macOS *Reduce motion* is on.
 - **Insertion:** insert style (`space` or `newline`).
 - **Sending:** auto-send after transcribing (off by default), countdown delay, include attachments.
 - **UI:** optionally hide Hermes's stock voice-conversation button (off by default). Recording indicators stay red; other accents follow your Hermes Desktop theme.
@@ -241,6 +242,7 @@ restore it:
 python tests/duck.py [--real]            # gateway routes: relative level, lease, crash restore, manual change
 python3 tests/helper.py [--fake] [--launchagent] [--self-remove]   # the laptop helper (test copy on other ports)
 node tests/duck_client.mjs               # the desktop client's hold/renew/release sequence and mode choice
+node tests/anim.mjs                      # text animations: which live words fade in, which composer text glows
 python tests/skill.py                    # the setup skill is registered and matches plugin.js
 python3 tests/no_raw_bridge.py           # plugin.js and the helper never touch Desktop's raw renderer bridge
 ```
