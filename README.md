@@ -156,7 +156,7 @@ switched in **Settings → Plugins → Better Voice → Engines** without downlo
   briefly; always off under *Reduce motion*), **Remove filler words**, and **Insert style** (`Inline` continues the
   line, `Block` puts each take in its own paragraph).
 - **Sending:** auto-send after transcribing (off by default) with its delay, and include attachments.
-- **Hermes interface:** hide Hermes's own voice-conversation button so it isn't confused with dictation.
+- **Hermes interface:** Hermes's own voice-conversation button is hidden by default (hands-free replaces it); turn this off to show it again.
 - **Hands-free:** **Hands-free mode** (off by default) and, under it: **Start/stop key**, **Tap the mic to start**,
   **Double-tap Space to start** (off by default), **Send after a pause of** (1 / **2** / 3 / 5 / 8 s / Never),
   **Keep listening after Hermes replies**, **Turn off after** (2 / **5** / 15 / 30 min) and **Voice commands** with
