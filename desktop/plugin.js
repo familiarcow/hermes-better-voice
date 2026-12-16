@@ -51,10 +51,8 @@ const DEFAULTS = {
   insertStyle: 'inline', // 'inline' | 'block'
   livePreview: true,
   trigger: { kind: 'key', code: 'Space' }, // or { kind: 'mouse', button: MouseEvent.button }
-  sendAttachments: true, // click the composer's own Send button so attachments go too
-  echoMode: 'default' // EXPERIMENT: mic echoCancellation mode: 'default' (true) | 'all' | 'remote-only'
+  sendAttachments: true // click the composer's own Send button so attachments go too
 }
-const ECHO_MODES = ['default', 'all', 'remote-only']
 const HOLD_CHOICES = [150, 250, 400]
 
 // Start/stop sounds, synthesized with Web Audio (no audio files). Each voice: oscillator `type`, pitch f0 -> f1
@@ -116,8 +114,7 @@ const sanitize = raw => {
     insertStyle: r.insertStyle === 'block' ? 'block' : 'inline',
     livePreview: bool('livePreview', DEFAULTS.livePreview),
     trigger: sanitizeTrigger(r.trigger),
-    sendAttachments: bool('sendAttachments', DEFAULTS.sendAttachments),
-    echoMode: ECHO_MODES.includes(r.echoMode) ? r.echoMode : DEFAULTS.echoMode
+    sendAttachments: bool('sendAttachments', DEFAULTS.sendAttachments)
   }
 }
 const SEND_RETRY_MS = 10_000
@@ -340,12 +337,6 @@ export default {
     let mic = null // { stream, ac, an, proc, ring: Int16Array[], ringN }
     let micOpening = null
     let warmTimer = 0
-    // EXPERIMENT: what the OS actually granted for the last mic open (shown on the settings page)
-    const micGranted = (() => {
-      let v = null
-      const subs = new Set()
-      return { get: () => v, set: n => { v = n; subs.forEach(f => f()) }, sub: f => (subs.add(f), () => subs.delete(f)) }
-    })()
     let raf = 0
     let level = 0
 
@@ -409,17 +400,10 @@ export default {
       if (micOpening) return micOpening
       micOpening = (async () => {
         if (!navigator.mediaDevices?.getUserMedia) throw new Error('microphone_unavailable')
-        const mode = P().echoMode
         const stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: mode === 'default' ? true : mode, noiseSuppression: true, autoGainControl: true },
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
           video: false
         })
-        try {
-          const st = stream.getAudioTracks()[0].getSettings()
-          micGranted.set({ asked: mode, echo: String(st.echoCancellation), device: stream.getAudioTracks()[0].label })
-        } catch {
-          /* diagnostics only */
-        }
         let ac
         try {
           ac = new AudioContext({ sampleRate: 16000 })
@@ -673,9 +657,7 @@ export default {
       raf = 0
       clearLevel()
       if (why !== 'discard') beep('stop')
-      // a non-default echo mode may duck other apps while the mic is open: release it right away instead of keeping it warm
-      if (P().echoMode !== 'default') setTimeout(() => !S.recording && closeMic(), 400)
-      else scheduleWarmClose()
+      scheduleWarmClose()
       if (t.n / 16000 < MIN_TAKE_S) {
         // accidental tap/hold: drop it
         t.state = 'inserted'
@@ -1944,8 +1926,6 @@ export default {
         /* storage unavailable: applies until restart */
       }
       applyHideVoice()
-      // the mic's echo mode is fixed when it opens: reopen on the next take
-      if (prev.echoMode !== next.echoMode && !S.recording) closeMic()
       // a not-yet-started hold of the old trigger is dropped; a started one still ends on its own key/button
       if (!sameTrigger(prev.trigger, next.trigger)) disarmHold()
       if (prev.autoSend && !next.autoSend) cancelAllCountdowns()
@@ -2055,28 +2035,6 @@ export default {
       })
     }
 
-    // EXPERIMENT: does a system-wide echo-cancellation mode make macOS lower other apps (like a FaceTime call does)?
-    function EchoRow() {
-      const p = useValue(prefs)
-      const [g, setG] = useState(micGranted.get())
-      useEffect(() => micGranted.sub(() => setG(micGranted.get())), [])
-      return jsx(ListRow, {
-        title: 'Experiment: mic echo mode',
-        description:
-          'Testing whether a call-style mic makes macOS lower other audio while you dictate. Play a video, pick a mode, hold to talk, listen. ' +
-          (g ? `Last mic: asked "${g.asked}", got echoCancellation=${g.echo}.` : 'No mic opened yet.'),
-        action: jsx(SegmentedControl, {
-          value: p.echoMode,
-          options: [
-            { id: 'default', label: 'Default' },
-            { id: 'all', label: 'All' },
-            { id: 'remote-only', label: 'Remote' }
-          ],
-          onChange: v => update({ echoMode: v })
-        })
-      })
-    }
-
     function SettingsPage() {
       const p = useValue(prefs)
       const spaceTrig = sameTrigger(p.trigger, SPACE_TRIGGER)
@@ -2165,7 +2123,6 @@ export default {
             checked: p.sendAttachments,
             onChange: on => update({ sendAttachments: on })
           }),
-          jsx(EchoRow, { key: 'echo' }),
           jsx(ListRow, {
             key: 'enter',
             title: 'Enter while transcribing',
