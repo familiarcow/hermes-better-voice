@@ -174,14 +174,16 @@ Windows and Linux.
 - **Hermes and the Desktop app on the same Mac.** Nothing to install: the Hermes server sets the volume (`osascript`)
   through the plugin's own `/api/plugins/better-voice/duck/*` routes. Settings shows "✓ Works on this computer".
 - **Hermes on another machine** (for example a Mac mini you reach from a laptop). The server can't change your laptop's
-  volume, so the laptop needs a small **helper**. Settings shows "Needs a small helper on this computer" and a
-  **Set up** button:
-  1. **Set up** opens a new chat with a ready-made request. Press Enter, then approve the one command the agent runs
-     on your laptop. It uses Hermes's "Execution on this computer"; the plugin's `better-voice-helper` skill tells the
-     agent the exact steps.
-  2. Settings switches to "✓ Connected (v1.0)" within a couple of seconds.
-  3. **Update**, **Repair** and **Remove** work the same way.
-  4. **Copy command** puts the same one-line command on your clipboard, if you'd rather paste it into Terminal
+  volume, so the laptop needs a small **helper**:
+  1. Turn on **Lower other audio while dictating**. If the helper is missing, a new chat opens right away with a
+     ready-made request. (If it doesn't, click the **Set up** button under the setting: Settings shows "Needs a small
+     helper on this computer".)
+  2. Press Enter in that chat, then approve the one command the agent runs on your laptop. It uses Hermes's
+     "Execution on this computer"; the plugin's `better-voice-helper` skill tells the agent the exact steps.
+  3. Back in Settings, the row switches to "✓ Connected (v1.0)" within a couple of seconds.
+  4. "Update available" and "Helper not responding" show the same way (a highlighted **Update** or **Repair**
+     button); click it, press Enter, approve. **Remove** works the same way.
+  5. **Copy command** puts the same one-line command on your clipboard, if you'd rather paste it into Terminal
      yourself (or execution on your computer is off).
 
 **What the helper is:**
@@ -241,6 +243,7 @@ restore it:
 python tests/duck.py [--real]            # gateway routes: relative level, lease, crash restore, manual change
 python3 tests/helper.py [--fake] [--launchagent] [--self-remove]   # the laptop helper (test copy on other ports)
 node tests/duck_client.mjs               # the desktop client's hold/renew/release sequence and mode choice
+node tests/autosetup.mjs                 # settings status states and when turning the setting on opens setup
 python tests/skill.py                    # the setup skill is registered and matches plugin.js
 python3 tests/no_raw_bridge.py           # plugin.js and the helper never touch Desktop's raw renderer bridge
 ```
