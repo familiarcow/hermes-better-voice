@@ -1133,7 +1133,7 @@ export default {
           sendNow(target, addr, stored)
           return
         }
-        cd.left-- // the dictation bar shows the countdown ring; no toast
+        cd.left-- // the dictation row's bottom bar shows the countdown; no toast
         cd.tick = Date.now()
         notify()
         cd.stop = ctx.setTimeout(step, 1000)
@@ -1878,23 +1878,17 @@ export default {
         : null
       const sendRows = target
         ? [...countdowns.values()].filter(cd => cd.target === target).map(cd => {
-            const remain = Math.max(0, Math.min(1, (cd.left + 1 - (Date.now() - cd.tick) / 1000) / Math.max(1, P().autoSendDelaySec)))
+            // sends after delay+1 ticks of the countdown loop; fill the bottom bar over exactly that time
+            const total = P().autoSendDelaySec + 1
+            const fill = Math.max(0, Math.min(1, (P().autoSendDelaySec - cd.left + (Date.now() - cd.tick) / 1000) / total))
             return jsxs('div', {
               key: 'send-' + cd.key,
               role: 'status',
               'aria-live': 'polite',
               className: 'lw-row mr-10 mb-2 flex items-center gap-2 rounded-xl border border-border/55 bg-muted/55 px-3 py-2 text-xs text-muted-foreground shadow-[inset_0_1px_0_rgba(255,255,255,0.35)] backdrop-blur-sm',
+              style: { position: 'relative', overflow: 'hidden' },
               children: [
-                jsxs('svg', {
-                  key: 'r',
-                  viewBox: '0 0 20 20',
-                  className: 'size-5 shrink-0 -rotate-90',
-                  'aria-hidden': 'true',
-                  children: [
-                    jsx('circle', { key: 'b', cx: 10, cy: 10, r: 7.5, fill: 'none', stroke: 'currentColor', strokeWidth: 2.5, className: 'text-border' }),
-                    jsx('circle', { key: 'f', cx: 10, cy: 10, r: 7.5, fill: 'none', stroke: 'currentColor', strokeWidth: 2.5, strokeLinecap: 'round', className: 'lw-acc', strokeDasharray: 47.12, strokeDashoffset: 47.12 * (1 - remain) })
-                  ]
-                }),
+                jsx('span', { key: 'p', className: 'lw-prog lw-acc-bg', 'aria-hidden': 'true', style: { transform: `scaleX(${fill})` } }),
                 jsx('span', { key: 't', className: 'min-w-0 flex-1 font-medium text-foreground/85', children: 'Auto-sending' }),
                 jsx('span', { key: 'h', className: 'shrink-0 text-[0.6875rem] text-muted-foreground/70', children: 'record again to keep going' }),
                 jsx('button', {
@@ -2119,7 +2113,7 @@ export default {
           jsx(ToggleRow, {
             key: 'auto',
             label: 'Auto-send after transcribing',
-            description: 'Once your dictation is transcribed, the message sends by itself after the delay below. A countdown ring shows in the dictation bar; record again or click ✕ to stop it.',
+            description: 'Once your dictation is transcribed, the message sends by itself after the delay below. A bar fills along the bottom of the dictation row until it sends; record again or click ✕ to stop it.',
             checked: p.autoSend,
             onChange: on => update({ autoSend: on })
           }),
