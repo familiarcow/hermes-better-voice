@@ -1,60 +1,88 @@
 #!/usr/bin/env python3
 """Better Voice one-time setup. Run it yourself; the plugin never downloads anything on its own.
 
-    python3 setup_runtime.py                 # live preview: Moonshine small + final model: large-v3-turbo
-    python3 setup_runtime.py --live medium   # more accurate live text, more CPU
-    python3 setup_runtime.py --live none     # no live words, final transcription only (smallest install)
-    python3 setup_runtime.py --final small.en  # lighter final model for low-RAM machines
-    python3 setup_runtime.py --check         # show what is installed, download nothing
+    python3 setup_runtime.py                       # detect this machine, install its best preview + final engines
+    python3 setup_runtime.py --list                # every engine/model: supported here? installed? size? licence
+    python3 setup_runtime.py --check               # verify what is installed (sha256 + a 1 s smoke decode); no downloads
+    python3 setup_runtime.py --preview sherpa-fastconformer --final mlx-whisper:large-v3-turbo   # explicit pair
+    python3 setup_runtime.py --add final=faster-whisper:small.en     # install an extra engine, keep the profile
+    python3 setup_runtime.py --live small|medium|none                # (older flag) Moonshine preview size, or none
+    python3 setup_runtime.py --final large-v3-turbo|small.en|base.en # (older flag) a faster-whisper model
 
-What it does (all under $HERMES_HOME, default ~/.hermes):
-  1. Moonshine live preview (skipped with --live none): creates better-voice/venv, installs the pinned
-     `moonshine-voice` package from PyPI, downloads the English streaming model (~100-300 MB).
-  2. Final model: downloads the faster-whisper model into the Hugging Face cache (large-v3-turbo is ~1.6 GB).
-Needs internet for those downloads only. Re-running is safe; finished downloads are reused.
+What it does (all under $HERMES_HOME, default ~/.hermes; the runtime dir is better-voice/, or live-whisper/ on
+installs from before the rename):
+  - each engine gets its own virtualenv in the runtime dir (venv = Moonshine, venv-sherpa, venv-mlx) with exact
+    package pins from backends.py;
+  - model files are downloaded once and checked against the sha256 pinned in backends.py (archives are unpacked
+    with path checks). Files already in your Hugging Face cache are reused when their sha256 matches;
+  - faster-whisper models go to the Hugging Face cache as before (faster-whisper itself lives in the Hermes env);
+  - the chosen engines are recorded in backends.json, which the plugin's `auto` setting reads.
+Needs internet for downloads only. Re-running is safe; verified files are reused.
 """
 import argparse
+import hashlib
+import importlib.util
+import json
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+import wave
 from pathlib import Path
 
-MOONSHINE_PIN = 'moonshine-voice==0.1.6'
-LIVE_HELPER_PINS = ('requests==2.34.2', 'tqdm==4.70.1', 'filelock==4.2.6')
-HUB_PIN = 'huggingface_hub>=0.24,<2'
-FINAL_MODELS = {
-    'large-v3-turbo': 'mobiuslabsgmbh/faster-whisper-large-v3-turbo',
-    'small.en': 'Systran/faster-whisper-small.en',
-    'base.en': 'Systran/faster-whisper-base.en',
-}
 HERE = Path(__file__).resolve().parent
 HOME = Path(os.environ.get('HERMES_HOME') or Path.home() / '.hermes')
 RT = HOME / 'better-voice'
 if not RT.exists() and (HOME / 'live-whisper').exists():
     RT = HOME / 'live-whisper'  # pre-rename install keeps working
 
+_spec = importlib.util.spec_from_file_location('_better_voice_backends', HERE / 'backends.py')
+bk = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(bk)
 
-MIN_PY = (3, 10)  # moonshine-voice needs 3.10+
+HUB_PIN = 'huggingface_hub>=0.24,<2'
+MIN_PY = (3, 10)
+UA = 'better-voice-setup'
+OLD_FINAL = list(bk.FINAL['faster-whisper']['models'])
 
 
-def _py_ok(exe):
+# ---- pythons and venvs ----------------------------------------------------------------------------------------
+def _py_ver(exe):
     try:
         out = subprocess.run([str(exe), '-c', 'import sys;print(sys.version_info[0], sys.version_info[1])'],
                              capture_output=True, text=True, timeout=20).stdout.split()
-        return (int(out[0]), int(out[1])) >= MIN_PY
+        return int(out[0]), int(out[1])
     except Exception:
-        return False
+        return None
 
 
-def find_python():
-    """A Python >= 3.10 for the Moonshine venv (macOS's built-in python3 is 3.9 and is too old)."""
-    cands = [sys.executable] + [shutil.which(f'python3.{m}') for m in range(14, 9, -1)] + [shutil.which('python3')]
+def _py_ok(exe):
+    v = _py_ver(exe)
+    return bool(v) and v >= MIN_PY
+
+
+def find_python(prefer=None):
+    """A Python for an engine venv: the engine's preferred versions first (via uv if present, then PATH), else any >= 3.10."""
+    cands = []
+    for v in prefer or []:
+        if shutil.which('uv'):
+            try:
+                p = subprocess.run(['uv', 'python', 'find', v], capture_output=True, text=True, timeout=30).stdout.strip()
+                if p:
+                    cands.append(p)
+            except Exception:
+                pass
+        cands.append(shutil.which(f'python{v}'))
+    cands += [sys.executable] + [shutil.which(f'python3.{m}') for m in range(14, 9, -1)] + [shutil.which('python3')]
     for c in cands:
         if c and _py_ok(c):
             return c
-    sys.exit('Setup needs Python 3.10 or newer to install the live-preview model, and none was found.\n'
-             'Install one (for example `brew install python@3.12`) and re-run, or use `--live none` to skip live preview.')
+    sys.exit('Setup needs Python 3.10 or newer for the engine virtualenvs, and none was found.\n'
+             'Install one (for example `brew install python@3.12` or `uv python install 3.12`) and re-run.')
 
 
 def run(*cmd):
@@ -63,50 +91,146 @@ def run(*cmd):
     subprocess.run([str(c) for c in cmd], check=True, env=env)
 
 
-def have_final(repo):
-    hub = Path(os.environ.get('HF_HOME') or Path.home() / '.cache' / 'huggingface') / 'hub'
-    snaps = hub / ('models--' + repo.replace('/', '--')) / 'snapshots'
-    return snaps.is_dir() and any((s / 'model.bin').exists() for s in snaps.iterdir())
-
-
-def have_live(arch):
-    d = RT / 'models' / 'download.moonshine.ai' / 'model' / f'{arch}-streaming-en'
-    return d.is_dir() and any(d.rglob('encoder.ort'))
-
-
-def have_faster_whisper():
-    try:
-        import importlib.util
-        if importlib.util.find_spec('faster_whisper') is not None:
-            return True
-    except Exception:
-        pass
-    return False
-
-
-def check():
-    py = RT / 'venv' / 'bin' / 'python'
-    print(f'runtime dir: {RT}')
-    print(f'  moonshine venv:      {"yes" if py.exists() else "no"}')
-    print(f'  worker.py:           {"yes" if (RT / "worker.py").exists() else "no"}')
-    print(f'  faster-whisper:      {"yes" if have_faster_whisper() else "not in this python (needed in Hermes env)"}')
-    for a in ('small', 'medium'):
-        print(f'  live model {a:<7}:    {"yes" if have_live(a) else "no"}')
-    for name, repo in FINAL_MODELS.items():
-        print(f'  final model {name:<14}: {"yes" if have_final(repo) else "no"}')
-
-
-def setup_live(arch):
+def ensure_venv(e):
+    """Create $RT/<venv> (if missing) and install the engine's pinned packages. Returns the venv python."""
     RT.mkdir(parents=True, exist_ok=True)
-    py = RT / 'venv' / 'bin' / 'python'
+    py = bk.venv_python(RT, e['venv'])
     if py.exists() and not _py_ok(py):
-        print('The existing Moonshine virtualenv uses a Python that is too old; recreating it...')
-        shutil.rmtree(RT / 'venv')
+        print(f'The existing {e["venv"]} uses a Python that is too old; recreating it...')
+        shutil.rmtree(RT / e['venv'])
     if not py.exists():
-        print('Creating the Moonshine virtualenv...')
-        run(find_python(), '-m', 'venv', RT / 'venv')
-    print('Installing', MOONSHINE_PIN)
-    run(py, '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', MOONSHINE_PIN, *LIVE_HELPER_PINS)  # helpers needed by Moonshine's model downloader
+        print(f'Creating {RT / e["venv"]} ...')
+        run(find_python(e.get('python')), '-m', 'venv', RT / e['venv'])
+    pip = [py, '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check']
+    if e.get('packages'):
+        print('Installing', ' '.join(e['packages']))
+        run(*pip, *e['packages'])
+    if e.get('no_deps'):
+        print('Installing (no dependencies)', ' '.join(e['no_deps']))
+        run(*pip, '--no-deps', *e['no_deps'])
+    return py
+
+
+# ---- verified downloads ---------------------------------------------------------------------------------------
+def sha256_file(p, chunk=1 << 22):
+    h = hashlib.sha256()
+    with open(p, 'rb') as f:
+        while True:
+            b = f.read(chunk)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def download(url, dest, sha, size=None):
+    """Stream url to dest, verifying sha256 (and size). Never leaves an unverified file at dest."""
+    dest = Path(dest)
+    part = dest.with_name(dest.name + '.part')
+    print(f'  downloading {url}' + (f' ({size / 1e6:.0f} MB)' if size else ''))
+    req = urllib.request.Request(url, headers={'User-Agent': UA})
+    h, n, last = hashlib.sha256(), 0, time.monotonic()
+    with urllib.request.urlopen(req, timeout=60) as r, open(part, 'wb') as f:
+        total = size or int(r.headers.get('Content-Length') or 0)
+        while True:
+            b = r.read(1 << 20)
+            if not b:
+                break
+            f.write(b)
+            h.update(b)
+            n += len(b)
+            if time.monotonic() - last > 3 and total:
+                last = time.monotonic()
+                print(f'    {n / 1e6:.0f} / {total / 1e6:.0f} MB')
+    if h.hexdigest() != sha or (size and n != size):
+        part.unlink()
+        raise RuntimeError(f'checksum mismatch for {url}: got sha256 {h.hexdigest()} ({n} bytes), expected {sha}')
+    os.replace(part, dest)
+
+
+def _hf_cache_file(repo, rev, name):
+    hub = Path(os.environ.get('HF_HOME') or Path.home() / '.cache' / 'huggingface') / 'hub'
+    p = hub / ('models--' + repo.replace('/', '--')) / 'snapshots' / rev / name
+    return p if p.exists() else None
+
+
+def _place(src, dest):
+    """Hard-link (same disk, no extra space) or copy a verified file into the model dir."""
+    tmp = Path(str(dest) + '.part')
+    if tmp.exists():
+        tmp.unlink()
+    try:
+        os.link(os.path.realpath(src), tmp)
+    except OSError:
+        shutil.copyfile(src, tmp)
+    os.replace(tmp, dest)
+
+
+def fetch_hf(name, model, m):
+    d = bk.model_dir(RT, 'final' if name in bk.FINAL else 'preview', name, model)
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        (d / bk.VERIFIED).unlink()  # re-verified below
+    except OSError:
+        pass
+    for fn, (sha, size) in m['files'].items():
+        dest = d / fn
+        if dest.is_file() and dest.stat().st_size == size and sha256_file(dest) == sha:
+            print(f'  {fn}: already present (sha256 ok)')
+            continue
+        cached = _hf_cache_file(m['repo'], m['revision'], fn)
+        if cached and os.path.getsize(cached) == size and sha256_file(cached) == sha:
+            print(f'  {fn}: reusing the verified copy in your Hugging Face cache')
+            _place(cached, dest)
+            continue
+        download(f'https://huggingface.co/{m["repo"]}/resolve/{m["revision"]}/{fn}', dest, sha, size)
+    (d / bk.VERIFIED).write_text(json.dumps({'source': f'{m["repo"]}@{m["revision"]}', 'at': int(time.time())}))
+    return d
+
+
+def _safe_member(t, top, fn):
+    """The tar member <top>/<fn>, only if it is a plain file with a safe relative path."""
+    want = f'{top}/{fn}'
+    for mem in t.getmembers():
+        if mem.name.lstrip('./') == want:
+            p = Path(mem.name)
+            if p.is_absolute() or '..' in p.parts or not mem.isfile():
+                raise RuntimeError(f'unsafe archive member {mem.name!r}')
+            return mem
+    raise RuntimeError(f'{want} missing from the archive')
+
+
+def fetch_archive(name, model, m):
+    d = bk.model_dir(RT, 'preview' if name in bk.PREVIEW else 'final', name, model)
+    d.mkdir(parents=True, exist_ok=True)
+    ok = all((d / fn).is_file() and (d / fn).stat().st_size == sz and sha256_file(d / fn) == sha
+             for fn, (sha, sz) in m['files'].items())
+    if not ok:
+        with tempfile.TemporaryDirectory(prefix='better-voice-dl-') as tmp:
+            arc = Path(tmp) / m['url'].rsplit('/', 1)[-1]
+            download(m['url'], arc, m['sha256'], m.get('archive_size'))
+            print(f'  unpacking {arc.name}')
+            with tarfile.open(arc) as t:
+                for fn, (sha, sz) in m['files'].items():
+                    mem = _safe_member(t, m['top'], fn)
+                    src = t.extractfile(mem)
+                    part = d / (fn + '.part')
+                    with open(part, 'wb') as f:
+                        shutil.copyfileobj(src, f)
+                    if part.stat().st_size != sz or sha256_file(part) != sha:
+                        part.unlink()
+                        raise RuntimeError(f'{fn}: checksum mismatch after unpacking')
+                    os.replace(part, d / fn)
+    else:
+        print('  model files already present (sha256 ok)')
+    (d / bk.VERIFIED).write_text(json.dumps({'source': m['url'], 'archive_sha256': m['sha256'], 'at': int(time.time())}))
+    return d
+
+
+# ---- per-engine installers ------------------------------------------------------------------------------------
+def setup_moonshine(arch):
+    e = bk.PREVIEW['moonshine']
+    py = ensure_venv(e)
     link = RT / 'worker.py'
     if link.exists() or link.is_symlink():
         link.unlink()
@@ -118,12 +242,18 @@ def setup_live(arch):
     run(py, '-I', '-c', code, RT / 'models', arch)
 
 
-def setup_final(name):
-    repo = FINAL_MODELS[name]
+def have_final(repo):
+    hub = Path(os.environ.get('HF_HOME') or Path.home() / '.cache' / 'huggingface') / 'hub'
+    snaps = hub / ('models--' + repo.replace('/', '--')) / 'snapshots'
+    return snaps.is_dir() and any((s / 'model.bin').exists() for s in snaps.iterdir())
+
+
+def setup_faster_whisper(name):
+    repo = bk.FINAL['faster-whisper']['models'][name]['repo']
     if have_final(repo):
-        print(f'Final model {name} already present.')
+        print(f'faster-whisper model {name} already present.')
         return
-    print(f'Downloading final model {name} ({repo})...')
+    print(f'Downloading faster-whisper model {name} ({repo})...')
     tmp = HOME / 'better-voice-setup-venv'
     py = tmp / 'bin' / 'python'
     try:
@@ -135,31 +265,253 @@ def setup_final(name):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def install(kind, name, model):
+    e = bk.entry(kind, name)
+    print(f'\n== {kind}: {name} ({model}) ==')
+    if name == 'moonshine':
+        setup_moonshine(model)
+    elif name == 'faster-whisper':
+        setup_faster_whisper(model)
+    else:
+        ensure_venv(e)
+        m = e['models'][model]
+        if m['source'] == 'hf':
+            fetch_hf(name, model, m)
+        elif m['source'] == 'archive':
+            fetch_archive(name, model, m)
+    record_install(kind, name, model)
+
+
+# ---- manifest ---------------------------------------------------------------------------------------------------
+def _pip_versions(e):
+    py = bk.venv_python(RT, e.get('venv', ''))
+    if e.get('in_process') or not py.exists():
+        return {}
+    try:
+        out = subprocess.run([str(py), '-m', 'pip', 'list', '--format=json', '--disable-pip-version-check'],
+                             capture_output=True, text=True, timeout=60).stdout
+        norm = lambda n: n.lower().replace('_', '-')  # noqa: E731
+        want = {norm(p.split('==')[0]) for p in e.get('packages', []) + e.get('no_deps', [])}
+        return {norm(d['name']): d['version'] for d in json.loads(out) if norm(d['name']) in want}
+    except Exception:
+        return {}
+
+
+def write_manifest(d):
+    RT.mkdir(parents=True, exist_ok=True)
+    p = RT / bk.MANIFEST
+    tmp = p.with_suffix('.tmp')
+    tmp.write_text(json.dumps(d, indent=2) + '\n')
+    os.replace(tmp, p)
+
+
+def record_install(kind, name, model):
+    d = bk.read_manifest(RT)
+    inst = d.setdefault('installed', {})
+    e = bk.entry(kind, name)
+    cur = inst.get(name) or {}
+    models = sorted(set(cur.get('models', [])) | {model})
+    inst[name] = {'kind': kind, 'models': models, 'venv': e.get('venv'), 'packages': _pip_versions(e),
+                  'at': int(time.time())}
+    d['detected'] = bk.detect()
+    write_manifest(d)
+
+
+def record_profile(preview, final):
+    d = bk.read_manifest(RT)
+    d['version'] = 1
+    d['profile'] = {'preview': {'backend': preview[0], 'model': preview[1]},
+                    'final': {'backend': final[0], 'model': final[1]}}
+    d['detected'] = bk.detect()
+    write_manifest(d)
+
+
+# ---- --list / --check ---------------------------------------------------------------------------------------------
+def list_engines():
+    mach = bk.detect()
+    print(f'machine: {mach}\nruntime dir: {RT}\n')
+    for kind, reg in (('preview', bk.PREVIEW), ('final', bk.FINAL)):
+        for name, e in reg.items():
+            sup = bk.supported(e, mach)
+            for model, m in e['models'].items():
+                inst = bk.installed(RT, kind, name, model) if not e.get('in_process') else bk.model_installed(RT, kind, name, model)
+                print(f'  {kind:<7} {name:<22} {model:<20} {"supported" if sup else "not supported":<14} '
+                      f'{"installed" if inst else "-":<10} {m.get("size", 0) / 1e9:5.2f} GB  {e.get("licence", "")}')
+    prof = bk.read_manifest(RT).get('profile')
+    print(f'\nprofile (auto): {json.dumps(prof) if prof else "none recorded (auto = Moonshine + faster-whisper, as before)"}')
+
+
+def _silence_wav():
+    fd, p = tempfile.mkstemp(suffix='.wav')
+    os.close(fd)
+    with wave.open(p, 'wb') as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b'\0\0' * 16000)
+    return p
+
+
+def smoke_final(name, model):
+    e = bk.FINAL[name]
+    py, d = bk.venv_python(RT, e['venv']), bk.model_dir(RT, 'final', name, model)
+    t0 = time.monotonic()
+    p = subprocess.Popen([str(py), '-I', str(HERE / e['worker']), str(d)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, text=True, env=dict(os.environ, HF_HUB_OFFLINE='1'))
+    wav = _silence_wav()
+    try:
+        ready = json.loads(p.stdout.readline() or '{}')
+        if ready.get('t') != 'ready':
+            return f'FAIL (start: {ready.get("msg", "no ready")})'
+        t1 = time.monotonic()
+        p.stdin.write(json.dumps({'id': 1, 'wav': wav, 'language': 'en'}) + '\n')
+        p.stdin.flush()
+        while True:
+            msg = json.loads(p.stdout.readline() or '{"t":"eof"}')
+            if msg.get('t') == 'result':
+                return f'ok (start {t1 - t0:.2f}s incl. warm-up, 1 s decode {msg.get("decode_s")}s)'
+            if msg.get('t') in ('error', 'eof'):
+                return f'FAIL ({msg.get("msg", "worker exited")})'
+    finally:
+        os.unlink(wav)
+        p.kill()
+
+
+def smoke_preview(name, model):
+    import struct
+    e = bk.PREVIEW[name]
+    py = bk.venv_python(RT, e['venv'])
+    if name == 'moonshine':
+        cmd = [str(py), '-I', str(RT / 'worker.py'), str(RT / 'models'), model]
+    else:
+        cmd = [str(py), '-I', str(HERE / e['worker']), str(bk.model_dir(RT, 'preview', name, model))]
+    t0 = time.monotonic()
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        ready = json.loads(p.stdout.readline() or b'{}')
+        if ready.get('t') != 'ready':
+            return f'FAIL (start: {ready.get("msg", "no ready")})'
+        t1 = time.monotonic()
+        for kind, payload in ((b'B', b''), (b'A', b'\0\0' * 16000), (b'E', b'')):
+            p.stdin.write(kind + struct.pack('>I', len(payload)) + payload)
+        p.stdin.flush()
+        while True:
+            msg = json.loads(p.stdout.readline() or b'{"t":"eof"}')
+            if msg.get('t') == 'final':
+                return f'ok (start {t1 - t0:.2f}s, 1 s of audio finalized)'
+            if msg.get('t') in ('error', 'eof'):
+                return f'FAIL ({msg.get("msg", "worker exited")})'
+    finally:
+        p.kill()
+
+
+def verify_model(kind, name, model):
+    m = bk.entry(kind, name)['models'][model]
+    if m['source'] not in ('hf', 'archive'):
+        return 'present' if bk.model_installed(RT, kind, name, model) else 'missing'
+    d = bk.model_dir(RT, kind, name, model)
+    bad = [fn for fn, (sha, sz) in m['files'].items()
+           if not ((d / fn).is_file() and (d / fn).stat().st_size == sz and sha256_file(d / fn) == sha)]
+    return 'sha256 ok' if not bad else f'BAD ({", ".join(bad)})'
+
+
+def check(smoke=True):
+    mach = bk.detect()
+    man = bk.read_manifest(RT)
+    print(f'runtime dir: {RT}\nmachine: {mach}')
+    print(f'profile: {json.dumps(man.get("profile")) if man.get("profile") else "none (auto = Moonshine + faster-whisper)"}')
+    ok = True
+    for kind, reg in (('preview', bk.PREVIEW), ('final', bk.FINAL)):
+        for name, e in reg.items():
+            if e.get('in_process'):
+                print(f'  {kind} {name}: runs inside Hermes (faster-whisper {"importable here" if importlib.util.find_spec("faster_whisper") else "not in this python; needed in the Hermes env"})')
+                for model in e['models']:
+                    print(f'    model {model:<20} {"present" if bk.model_installed(RT, kind, name, model) else "-"}')
+                continue
+            venv_ok = bk.runtime_ok(RT, kind, name)
+            models = [mo for mo in e['models'] if bk.model_installed(RT, kind, name, mo) or (venv_ok and (bk.model_dir(RT, kind, name, mo)).exists())]
+            print(f'  {kind} {name}: venv {"ok" if venv_ok else "-"}{"" if bk.supported(e, mach) else " (not supported on this machine)"}')
+            for model in models:
+                v = verify_model(kind, name, model)
+                line = f'    model {model:<20} {v}'
+                if smoke and venv_ok and v in ('sha256 ok', 'present'):
+                    r = smoke_final(name, model) if kind == 'final' else smoke_preview(name, model)
+                    line += f'; worker {r}'
+                    ok &= r.startswith('ok')
+                ok &= not v.startswith('BAD')
+                print(line)
+    print('\nall checks passed' if ok else '\nSOME CHECKS FAILED')
+    return ok
+
+
+# ---- CLI --------------------------------------------------------------------------------------------------------
+def parse_choice(kind, s):
+    """'name[:model]' -> (name, model); also the older forms: --live small|medium|none, --final <faster-whisper model>."""
+    reg = bk.PREVIEW if kind == 'preview' else bk.FINAL
+    if s == 'none' and kind == 'preview':
+        return ('none', None)
+    if kind == 'preview' and s in bk.PREVIEW['moonshine']['models']:
+        return ('moonshine', s)
+    if kind == 'final' and s in OLD_FINAL:
+        return ('faster-whisper', s)
+    name, _, model = s.partition(':')
+    if name not in reg:
+        sys.exit(f'unknown {kind} engine {name!r}; choose from: {", ".join(reg)}' + (', none' if kind == 'preview' else ''))
+    model = model or reg[name]['default_model']
+    if model not in reg[name]['models']:
+        sys.exit(f'unknown model {model!r} for {name}; choose from: {", ".join(reg[name]["models"])}')
+    return (name, model)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--live', choices=['small', 'medium', 'none'], default='small')
-    ap.add_argument('--final', choices=list(FINAL_MODELS), default='large-v3-turbo')
+    ap.add_argument('--preview', help='live preview engine[:model], or none (default: auto for this machine)')
+    ap.add_argument('--final', help='final engine[:model] (default: auto). A bare faster-whisper model name still works.')
+    ap.add_argument('--live', choices=['small', 'medium', 'none'], help='older flag: Moonshine preview size, or none')
+    ap.add_argument('--add', action='append', default=[], metavar='KIND=ENGINE[:MODEL]',
+                    help='install an extra engine without changing the profile (repeatable)')
+    ap.add_argument('--list', action='store_true')
     ap.add_argument('--check', action='store_true')
+    ap.add_argument('--no-smoke', action='store_true', help='with --check: skip starting the workers')
     a = ap.parse_args()
+    if a.list:
+        return list_engines()
     if a.check:
-        return check()
+        sys.exit(0 if check(smoke=not a.no_smoke) else 1)
+    mach = bk.detect()
     try:
-        if a.live != 'none':
-            setup_live(a.live)
-        setup_final(a.final)
-    except subprocess.CalledProcessError as ex:
+        if a.add:
+            for spec in a.add:
+                kind, _, val = spec.partition('=')
+                if kind not in ('preview', 'final') or not val:
+                    sys.exit(f'--add wants preview=ENGINE[:MODEL] or final=ENGINE[:MODEL], got {spec!r}')
+                name, model = parse_choice(kind, val)
+                if name != 'none':
+                    install(kind, name, model)
+            if not (a.preview or a.final or a.live):
+                print('\nDone. The profile (what `auto` uses) is unchanged; select the new engine in config to use it.')
+                return
+        auto = bk.pick(mach)
+        preview = parse_choice('preview', a.live or a.preview) if (a.live or a.preview) else auto['preview']
+        final = parse_choice('final', a.final) if a.final else auto['final']
+        for kind, (name, model) in (('preview', preview), ('final', final)):
+            if name != 'none' and not bk.supported(bk.entry(kind, name), mach):
+                sys.exit(f'{name} does not run on this machine ({mach}). See --list.')
+        print(f'machine: {mach}\nprofile: preview={preview[0]}{":" + preview[1] if preview[1] else ""}  final={final[0]}:{final[1]}')
+        sizes = [bk.entry(k, n)['models'][m].get('size', 0) for k, (n, m) in (('preview', preview), ('final', final)) if n != 'none']
+        print(f'downloads (at most, files already present are reused): ~{sum(sizes) / 1e9:.2f} GB of models plus Python packages')
+        if preview[0] != 'none':
+            install('preview', *preview)
+        install('final', *final)
+        record_profile(preview, final)
+    except (subprocess.CalledProcessError, OSError, RuntimeError) as ex:
         sys.exit(f'\nSetup step failed ({ex}). This usually means no internet or a blocked download. Fix that and re-run; finished steps are reused.')
-    print('\nDone. Now enable it in Hermes:')
+    print('\nDone. Recorded in', RT / bk.MANIFEST)
+    print('Enable it in Hermes (the engine keys default to auto, which uses this profile):')
     print('  hermes plugins enable better-voice')
     print('  hermes config set stt.provider better_voice')
-    print('  hermes config set stt.streaming', 'false' if a.live == 'none' else 'true')
-    if a.live == 'medium':
-        print('  hermes config set stt.better_voice.preview_model medium')
-    if a.live == 'none':
-        print('  hermes config set stt.better_voice.preview_model none')
-    if a.final != 'large-v3-turbo':
-        print(f'  hermes config set stt.better_voice.final_model {a.final}')
-    print('Then install the desktop half (see README) and reload desktop plugins.')
+    print('  hermes config set stt.streaming', 'false' if preview[0] == 'none' else 'true')
+    print('Then install the desktop half (see README) and reload desktop plugins. Check with: setup_runtime.py --check')
 
 
 if __name__ == '__main__':
