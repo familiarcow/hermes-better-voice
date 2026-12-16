@@ -847,22 +847,23 @@ export default {
         t.etaStart = t.stopAt || now // first estimate, or a retry/undo restarted the take
         t.etaEnd = 0
         t.prog = 0
+        t.finishing = false
       }
       if (ms === 0 && t.etaEnd) return // server's estimate ran out: keep the old end so the bar eases instead of jumping
       t.etaEnd = now + ms
       startProg()
     }
-    // Until (or unless: older server) the server sends an estimate, guess from the take length: ~0.5 s per
-    // audio second + 1 s, the large-v3-turbo speed measured on an M-series mini.
-    const guessEnd = t => t.stopAt + 1000 + (t.n / 16) * 0.5
+    // Until (or unless: older server) the server sends an estimate, guess from the take length: mostly fixed
+    // overhead (Whisper pads to 30 s windows) plus a little per audio second.
+    const guessEnd = t => t.stopAt + 2500 + (t.n / 16) * 0.15
     const progOf = t => {
       if (!t.etaEnd && !t.stopAt) return t.prog || 0
       const start = t.etaEnd ? t.etaStart : t.stopAt
       const end = t.etaEnd || guessEnd(t)
       const span = Math.max(300, end - start)
       const lin = (Date.now() - start) / span
-      const p = lin < 0.85 ? lin : 0.85 + 0.13 * (1 - Math.exp(-(lin - 0.85) * 3))
-      return Math.max(t.prog || 0, Math.min(0.98, p))
+      // steady fill to 95% exactly at the estimate; only creeps (toward 99%) if it actually runs over
+      return lin <= 1 ? 0.95 * lin : 0.95 + 0.04 * (1 - Math.exp(-(lin - 1) * 2))
     }
     let progRaf = 0
     const startProg = () => {
@@ -870,9 +871,14 @@ export default {
       const frame = () => {
         progRaf = 0
         if (disposed) return
-        const live = S.takes.filter(t => t.state === 'processing' && (t.etaEnd || t.stopAt))
+        const live = S.takes.filter(t => t.state === 'processing' && !t.finishing && (t.etaEnd || t.stopAt))
+        const now = performance.now()
         for (const t of live) {
-          t.prog = progOf(t)
+          // glide toward the target (no jumps when a new estimate arrives); never go backwards
+          const dt = Math.min(100, now - (t.progAt || now))
+          t.progAt = now
+          const target = progOf(t), cur = t.prog || 0
+          t.prog = Math.max(cur, cur + (target - cur) * Math.min(1, dt / 140))
           const el = document.querySelector(`[data-lw-prog="${t.id}"]`)
           if (el) el.style.transform = `scaleX(${t.prog.toFixed(4)})`
         }
@@ -881,10 +887,25 @@ export default {
       progRaf = requestAnimationFrame(frame)
     }
 
+    // done: zip the bar to full with a quick ease-out, then let the row clear
+    const finishBar = async t => {
+      const el = document.querySelector(`[data-lw-prog="${t.id}"]`)
+      if (!el) return
+      t.finishing = true
+      const ms = Math.round(140 + 160 * (1 - (t.prog || 0))) // shorter when it's nearly there
+      el.style.transition = `transform ${ms}ms cubic-bezier(.2,.9,.3,1)`
+      void el.offsetWidth
+      el.style.transform = 'scaleX(1)'
+      t.prog = 1
+      await sleep(ms + 60)
+    }
+
     const poll = async t => {
       let fails = 0
       while (!disposed && !t.aborted) {
-        await sleep(700)
+        // poll faster around the expected finish so the bar completes the moment the text is ready
+        const left = t.etaEnd ? t.etaEnd - Date.now() : 1e9
+        await sleep(left < 900 ? 200 : 700)
         if (disposed || t.aborted) return
         if (overdue(t)) return abort(t, 'timeout')
         try {
@@ -895,6 +916,8 @@ export default {
           if (r?.partial) t.partial = r.partial
           setEta(t, r?.eta_ms)
           if (r?.state === 'done') {
+            await finishBar(t)
+            if (disposed || t.aborted || t.state !== 'processing') return
             t.text = String(r.text || '').trim()
             t.state = t.text ? 'ready' : 'empty'
             notify()

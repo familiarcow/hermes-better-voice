@@ -49,8 +49,10 @@ TURBO_CAP_MIN_S = 120
 TURBO_CAP_MULT = 3
 TURBO_CAP_PAD_S = 60
 EST_RATE_DEFAULT = 0.15               # first-guess decode seconds per audio second (replaced by measurement)
-EST_BASE_DEFAULT_S = 0.4              # first-guess fixed per-take overhead
+EST_BASE_DEFAULT_S = 1.5              # first-guess fixed per-take overhead (Whisper's 30 s window padding)
 EST_LOAD_DEFAULT_S = 3.0              # first-guess cold model load
+EST_HIST = 24                         # warm decodes kept for the timing fit
+EST_RECENT = 50                       # predicted-vs-actual rows kept in eta.json
 WEDGED_SLOT_TIMEOUT_S = 2             # slot wait while an earlier decode is wedged (fail fast to 'busy')
 
 
@@ -403,6 +405,56 @@ class Turbo:
         self.load_s = None        # EWMA of a cold model load
         self.warm = set()         # final model names loaded in this process
         self.cur = None           # take currently decoding
+        self.hist = []            # recent warm decodes [(audio_s, decode_s)], fitted to decode = base + rate * audio
+        self.recent = []          # recent takes {audio, predicted, actual} for accuracy checks (eta.json)
+        self._restore()
+
+    # ---- persisted timing model (survives gateway restarts) ----
+    @staticmethod
+    def _eta_path():
+        return _rt() / 'eta.json'
+
+    def _restore(self):
+        try:
+            d = json.loads(self._eta_path().read_text())
+            self.hist = [(float(a), float(s)) for a, s in d.get('hist', [])][-EST_HIST:]
+            self.recent = [r for r in d.get('recent', []) if isinstance(r, dict)][-EST_RECENT:]
+            if isinstance(d.get('load_s'), (int, float)):
+                self.load_s = float(d['load_s'])
+            self._fit()
+        except Exception:
+            pass  # no file yet / unreadable: start from the default guesses
+
+    def _save(self):
+        try:
+            p = self._eta_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix('.tmp')
+            tmp.write_text(json.dumps({'hist': self.hist, 'load_s': self.load_s, 'recent': self.recent,
+                                       'rate': self.rate, 'base': self.base}))
+            os.replace(tmp, p)
+        except Exception:
+            pass
+
+    def _fit(self):
+        """Least-squares line through recent decodes; falls back to a ratio when lengths are too similar."""
+        h = self.hist
+        if not h:
+            return
+        n = len(h)
+        ma = sum(a for a, _ in h) / n
+        ms = sum(s for _, s in h) / n
+        var = sum((a - ma) ** 2 for a, _ in h)
+        if n >= 3 and var / n >= 4.0:  # lengths spread by ~2 s+: slope and intercept are both meaningful
+            rate = sum((a - ma) * (s - ms) for a, s in h) / var
+            base = ms - rate * ma
+            if rate > 0.005 and base >= 0:
+                self.rate, self.base = rate, min(base, 5.0)
+                return
+        # too few / too similar takes for a line: keep the default per-second rate and treat the rest as fixed
+        # overhead (Whisper pads to 30 s windows, so on most machines the fixed part dominates)
+        self.rate = EST_RATE_DEFAULT
+        self.base = min(5.0, max(0.05, ms - EST_RATE_DEFAULT * ma))
 
     # ---- progress estimate (cosmetic: drives the desktop row's loading bar) ----
     @staticmethod
@@ -458,11 +510,24 @@ class Turbo:
         if load_s > 0.4:
             self.load_s = self._ewma(self.load_s, load_s)
         self.warm.add(final)
-        if audio >= 1.0:
-            base = self.base if self.base is not None else EST_BASE_DEFAULT_S
-            self.rate = max(0.01, self._ewma(self.rate, max(0.0, dec_s - base) / audio))
-        else:
-            self.base = max(0.05, self._ewma(self.base, dec_s))
+        if audio > 0.2:
+            self.hist = (self.hist + [(round(audio, 3), round(dec_s, 3))])[-EST_HIST:]
+            self._fit()
+
+    def _record(self, take, ok):
+        """After a final pass: log predicted vs actual, keep the last few for accuracy checks, persist."""
+        try:
+            actual = time.monotonic() - (take.fin_at or time.monotonic())
+            pred = take.est_s or 0.0
+            audio = self.audio_s(take)
+            _log.info('final pass %s: audio %.1fs predicted %.2fs actual %.2fs (%+.0f%%)%s', take.id, audio, pred,
+                      actual, (pred - actual) / actual * 100 if actual > 0 else 0, '' if ok else ' [failed]')
+            if ok:
+                self.recent = (self.recent + [{'audio': round(audio, 2), 'predicted': round(pred, 2),
+                                               'actual': round(actual, 2), 'at': int(time.time())}])[-EST_RECENT:]
+            self._save()
+        except Exception:
+            pass
 
     def put(self, take):
         with self.lock:
@@ -588,6 +653,7 @@ class Turbo:
             take.state = 'finalizing'
             try:
                 text = self._decode(take)
+                self._record(take, True)
                 if take.state == 'cancelled':
                     continue
                 take.text = text
