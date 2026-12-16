@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (shared engine)
+- **One shared speech engine for every Hermes profile.** The models load once per computer, not once per profile, so turning Better Voice on in another profile costs almost no extra memory. Each profile's own settings travel with every request, and its recordings and history stay in its own folder.
+- **Loads on demand, unloads when idle.** Models start loading when you press to dictate. A new Settings → Engines → **Unload when idle** setting offers 5 min, 10 min (default), 30 min or Keep loaded. It replaces the old rule that only unloaded on Macs with 16 GB or less.
+
 ## Unreleased (send after switching)
 - **An auto-send you already scheduled still goes out after you switch chats.** If a dictation's auto-send countdown is running when you switch chats, or the dictation is still transcribing with auto-send on, the countdown keeps going. When it ends, the message is sent to the chat you dictated it in. It is never sent to the chat you switched to. A dictation you are still *recording* is discarded on a switch, as before.
 - **How it is sent:** if that chat is still on screen (for example a tile beside the one you are in), it goes through that chat's composer (`host.composer.submit`), just like pressing Enter there. Otherwise it goes straight to that chat's own agent through Hermes's `prompt.submit`, with `queued: true`, the same flag Desktop uses when it sends a queued message. If the agent is still replying, the message waits for the reply to finish and never interrupts it. Better Voice keeps that agent's connection open until the send is done (`host.retainProfile`). It also checks that the dictated text is really in the chat's saved draft before sending, and never sends anything other than what you dictated.
