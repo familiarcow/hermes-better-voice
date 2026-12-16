@@ -157,6 +157,11 @@ switched in **Settings → Plugins → Better Voice → Engines** without downlo
   line, `Block` puts each take in its own paragraph).
 - **Sending:** auto-send after transcribing (off by default) with its delay, and include attachments.
 - **Hermes interface:** hide Hermes's own voice-conversation button so it isn't confused with dictation.
+- **Hands-free:** **Hands-free mode** (off by default) and, under it: **Start/stop key**, **Tap the mic to start**,
+  **Double-tap Space to start** (off by default), **Send after a pause of** (1 / **2** / 3 / 5 / 8 s / Never),
+  **Keep listening after Hermes replies**, **Turn off after** (2 / **5** / 15 / 30 min) and **Voice commands** with
+  the three phrases. **Spoken replies** (off by default) and **Speak at most** sit under **Sound**. See
+  [Hands-free mode](#hands-free-mode).
 
 Recording indicators are always red; everything else follows your Hermes Desktop accent colour.
 
@@ -192,6 +197,44 @@ If the final engine fails on a take, that take falls back to `faster-whisper` (w
 live preview's text.
 
 ---
+
+## Hands-free mode
+
+Talk to Hermes without holding anything. Turn it on in **Settings → Plugins → Better Voice → Hands-free**, then start
+it in one of these ways:
+
+- tap your **start/stop key** (a key or mouse button you pick; it works anywhere in the window);
+- tap the composer **mic** (holding the mic is still push-to-talk);
+- use **⌘K → Better Voice: start/stop hands-free**, or give it a shortcut in Hermes **Settings → Keybindings**;
+- **double-tap Space** in an empty composer (off by default).
+
+While it is on, the microphone stays open (macOS shows its mic indicator). Each thing you say becomes a normal
+Better Voice take: you see the live words, and the accurate text lands in the composer, where you can still edit
+it. When you stop talking for the pause you chose (2 s by default), a bar fills and the message sends. Start
+talking again before the bar fills and your words are added to the same message. After Hermes answers it is
+already listening for your next message. Hold-to-talk keeps working as before.
+
+- **While Hermes is replying** it keeps listening. Your next message waits and goes as soon as the reply has
+  finished. It never interrupts a reply.
+- **Voice commands**, said on their own after a short pause as the last thing you say, and removed from the
+  message: **"send it"** sends now, **"scratch that"** throws away what you just said (said on its own, the
+  previous thing you said), **"stop listening"** turns hands-free off. You can change each phrase, or clear it to
+  turn that command off. "Can you send it" said in one breath is just text.
+- **Stopping** (the start/stop key, the mic, the ✕ on the hands-free row, "stop listening", or 5 minutes without
+  speech) leaves anything unsent in the composer. Escape still throws away the take you're in.
+- **Switching chats** stops hands-free. A send that was already counting down still goes to the chat you said it
+  in, never the one you switched to.
+- The composer shows one **Hands-free** row the whole time: *Listening*, *Sending after the pause*, *Waiting for
+  Hermes to finish, then sending*, or *Speaking the reply*, with a ✕ to stop. The mic shows quiet bars in your
+  accent colour at the room's level and turns red while you talk. With *Reduce motion* the bars stay still.
+- **Spoken replies** (Settings → Sound, off by default) read Hermes's answer aloud with your Mac's own voice
+  (macOS `say`; nothing to download), up to **2 sentences** by default (or 1 paragraph, or everything). It stops the
+  moment you talk or press any key.
+- Short noises (a cough, a door) and Whisper's usual near-silence guesses ("Thank you.") are ignored, and the
+  speech models stay loaded while hands-free is on, so the first word after a long pause is not slow.
+- Because hands-free replaces it, Hermes's own voice-conversation button (**Start voice conversation**, or **Talk to
+  Hermes** in the redesigned composer) is now hidden by default. **Settings → Hermes interface** shows it again.
+  Hermes's own voice shortcut (Ctrl+B) still opens Hermes's voice mode.
 
 ## Lower other audio while dictating
 

@@ -30,6 +30,9 @@
  *  - If the backend is unreachable, this plugin stops intercepting and the stock mic works as usual.
  *  - Optional (macOS, off by default): lower other audio while dictating, to a % of the current volume. Same computer:
  *    the plugin's /duck routes; gateway elsewhere: a 127.0.0.1 helper set up from Settings (see createDucker).
+ *  - Hands-free mode (Settings → Hands-free, off by default): the mic stays open, a desktop VAD (engine.py's Segmenter,
+ *    ported) turns each stretch of speech into a normal take, a pause sends (held while Hermes replies), voice
+ *    commands "send it" / "scratch that" / "stop listening"; optional spoken replies (macOS say via /speak).
  * Local only: audio goes to your own gateway, nothing else. Plain ESM, no eval, scoped timers/listeners.
  */
 import {
@@ -49,11 +52,12 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'better-voice'
 
-// First-run value for 'Hide the stock voice-conversation button'. Default off: this plugin never hides stock UI unless the user asks.
-const HIDE_VOICE_BUTTON_ON_FIRST_RUN = false
+// First-run value for 'Hide the stock voice-conversation button'. On since hands-free mode replaces Hermes's own voice
+// mode (Tyler, hands-free decision 6); the setting stays and turning it off shows the button again.
+const HIDE_VOICE_BUTTON_ON_FIRST_RUN = true
 
 const DEFAULTS = {
-  hideVoiceModeButton: false,
+  hideVoiceModeButton: true,
   autoSend: false,
   autoSendDelaySec: 3, // 0-10; 0 = immediately
   holdDelayMs: 250, // 150 | 250 | 400; with text in the composer: + 100
@@ -67,9 +71,36 @@ const DEFAULTS = {
   duckOthers: false, // macOS: lower other audio while dictating
   duckLevelPct: 25, // 0-50 in steps of 5: % OF THE CURRENT volume (relative, never louder)
   animations: true, // live words fade in from the accent; landed text glows briefly (off under prefers-reduced-motion)
-  removeFillers: true // drop "um", "uh", "erm", "hmm" from the inserted text and the live preview
+  removeFillers: true, // drop "um", "uh", "erm", "hmm" from the inserted text and the live preview
+  // hands-free mode: keeps listening, sends after a pause, until you turn it off
+  handsFree: false, // the feature (its triggers do nothing while off)
+  hfTrigger: null, // tap to start/stop: a key or mouse button, never one of the hold triggers, never Space
+  hfMicTap: true, // tapping the mic starts hands-free (holding it is still push-to-talk)
+  hfSendAfterSec: 2, // pause before it sends: 1 | 2 | 3 | 5 | 8; 0 = never (only "send it" or Enter)
+  hfKeepListening: true, // off: one message, then hands-free turns off
+  hfIdleMin: 5, // turns itself off after this many minutes without speech
+  hfCommands: true, // spoken commands
+  hfSendPhrase: 'send it',
+  hfCancelPhrase: 'scratch that',
+  hfStopPhrase: 'stop listening',
+  hfDoubleSpace: false, // double-tap Space (empty composer) also starts/stops it
+  speakReplies: false, // read Hermes's replies aloud in hands-free mode (macOS `say`)
+  speakMax: 'two' // 'two' sentences | 'para' (first paragraph) | 'all'
 }
 const HOLD_CHOICES = [150, 250, 400]
+const HF_SEND_CHOICES = [1, 2, 3, 5, 8, 0]
+const HF_IDLE_CHOICES = [2, 5, 15, 30]
+const PHRASE_MAX = 40
+// a command phrase: letters, spaces and apostrophes, lowercase, at most PHRASE_MAX characters; '' = off
+export const cleanPhrase = s =>
+  String(s ?? '')
+    .toLowerCase()
+    .replace(/[’]/g, "'")
+    .replace(/[^\p{L}' ]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, PHRASE_MAX)
+    .trim()
 
 // Start/stop sounds, synthesized with Web Audio (no audio files). Each voice: oscillator `type`, pitch f0 -> f1
 // (exponential sweep over `sweep` s), peak `vol`, `atk` attack, `dur` total length, `sat` = tanh saturation
@@ -179,6 +210,13 @@ const sanitizeTrigger2 = (t, first) => {
   const t2 = parseTrigger(t)
   return t2 && !sameTrigger(t2, first) ? t2 : null
 }
+// hands-free start/stop trigger: same keys/buttons as the hold triggers except Space (it types), never equal to one
+const sanitizeHfTrigger = (t, first, second) => {
+  const h = parseTrigger(t)
+  if (!h || (h.kind === 'key' && h.code === 'Space')) return null
+  return sameTrigger(h, first) || (second && sameTrigger(h, second)) ? null : h
+}
+const SPEAK_MAX_IDS = ['two', 'para', 'all']
 const IS_MAC = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent || '')
 const KEY_NAMES = {
   Space: 'Space',
@@ -239,9 +277,25 @@ const sanitize = raw => {
     duckOthers: bool('duckOthers', DEFAULTS.duckOthers),
     duckLevelPct: DUCK_LEVELS.includes(Number(r.duckLevelPct)) ? Number(r.duckLevelPct) : DEFAULTS.duckLevelPct,
     animations: bool('animations', DEFAULTS.animations),
-    removeFillers: bool('removeFillers', DEFAULTS.removeFillers)
+    removeFillers: bool('removeFillers', DEFAULTS.removeFillers),
+    handsFree: bool('handsFree', DEFAULTS.handsFree),
+    hfTrigger: sanitizeHfTrigger(r.hfTrigger, trigger, sanitizeTrigger2(r.trigger2, trigger)),
+    hfMicTap: bool('hfMicTap', DEFAULTS.hfMicTap),
+    hfSendAfterSec: HF_SEND_CHOICES.includes(Number(r.hfSendAfterSec)) ? Number(r.hfSendAfterSec) : DEFAULTS.hfSendAfterSec,
+    hfKeepListening: bool('hfKeepListening', DEFAULTS.hfKeepListening),
+    hfIdleMin: HF_IDLE_CHOICES.includes(Number(r.hfIdleMin)) ? Number(r.hfIdleMin) : DEFAULTS.hfIdleMin,
+    hfCommands: bool('hfCommands', DEFAULTS.hfCommands),
+    hfSendPhrase: typeof r.hfSendPhrase === 'string' ? cleanPhrase(r.hfSendPhrase) : DEFAULTS.hfSendPhrase,
+    hfCancelPhrase: typeof r.hfCancelPhrase === 'string' ? cleanPhrase(r.hfCancelPhrase) : DEFAULTS.hfCancelPhrase,
+    hfStopPhrase: typeof r.hfStopPhrase === 'string' ? cleanPhrase(r.hfStopPhrase) : DEFAULTS.hfStopPhrase,
+    hfDoubleSpace: bool('hfDoubleSpace', DEFAULTS.hfDoubleSpace),
+    speakReplies: bool('speakReplies', DEFAULTS.speakReplies),
+    speakMax: SPEAK_MAX_IDS.includes(r.speakMax) ? r.speakMax : DEFAULTS.speakMax
   }
 }
+// Settings saved before hands-free existed get its defaults, and the stock voice button hidden once (decision 6:
+// hidden by default now that hands-free replaces it; the toggle still shows it again).
+const migrate = saved => (saved && typeof saved === 'object' && !('handsFree' in saved) ? { ...saved, hideVoiceModeButton: true } : saved)
 
 // ── text animations: pure helpers (tests/anim.mjs) ──
 // Live preview words keep a stable key while they stay the same, so React keeps their element and the CSS fade-in
@@ -490,6 +544,7 @@ const composerFormOf = el => {
 // agent is busy it reads Stop / Queue message / Steer… / Redirect… instead, so those are never clicked.
 const SEND_LABELS = new Set(['Send'])
 const START_VOICE_LABEL = 'Start voice conversation'
+const PORTAL_VOICE_LABEL = 'Talk to Hermes' // the same button in the Portal composer (portal-actions.tsx, en.ts composer.talk)
 const ABORT_MIN_MS = 90_000 // auto-cancel a take stuck in 'processing' after max(90 s, 3 × audio + 60 s)
 const SAFE_ID = /^[A-Za-z0-9_-]{1,64}$/
 const randomId = () => `desk-${Math.random().toString(36).slice(2, 10)}${Math.random().toString(36).slice(2, 8)}`
@@ -941,6 +996,213 @@ export function missingText(profile, gatewayProfile) {
   return 'Better Voice is turned off in Hermes (an update can do this). Run: hermes plugins enable better-voice'
 }
 
+// ── hands-free mode: pure helpers (tests/handsfree.mjs) ──
+// While hands-free is on the mic stays open; a small energy VAD (a port of the gateway's Segmenter, engine.py) turns
+// each stretch of speech into a normal take, and a pause sends the message.
+export const VAD_FRAME = 320 // 20 ms at 16 kHz, same as engine.py SEG_FRAME
+export const HF = {
+  onsetMs: 200, // a take starts after this much voice...
+  onsetWinMs: 300, // ...within this window
+  endMs: 700, // a take ends after this much silence...
+  endLongMs: 1400, // ...or this much when the words so far trail off ("and", "um", "the"…)
+  pauseMs: 250, // a pause this long inside a take marks where a voice command may start
+  cmdAfterMs: 500, // a command phrase fires after this much silence
+  minVoicedMs: 500, // a take with less voice than this is dropped silently
+  prerollSamples: 12800, // 800 ms of audio before the onset goes into the take
+  speakGraceMs: 500, // a spoken reply can't be talked over in its first half second (its own start)
+  speakBoostDb: 8 // while a reply plays, voice must be this much louder to count (echo residue)
+}
+// Energy of one frame in dBFS (engine.py Segmenter._frame_db). pcm: Int16Array.
+export function frameDb(pcm, from = 0, to = pcm.length) {
+  const n = to - from
+  if (n <= 0) return -90
+  let e = 0
+  for (let i = from; i < to; i++) e += pcm[i] * pcm[i]
+  e /= n
+  return e > 0 ? 10 * Math.log10(e / (32768 * 32768)) : -90
+}
+// Stateful VAD over 16 kHz Int16 blocks. The noise floor drops fast into pauses and rises 0.25 dB/s, voiced means
+// louder than max(floor + 10 dB, -62 dB): the same numbers as engine.py, so desktop and gateway agree.
+// feed(pcm, boostDb = 0) -> { frames, voiced } for the frames finished by this block; the state carries:
+//   sil (silent frames in a row), run (voiced frames within the last onset window), voicedTotal.
+// warmup: for the first N frames the floor follows the quietest frame so far instead of the first one (hands-free can
+// start while you are already talking; engine.py's Segmenter starts at a take's first frame, which is never speech-only).
+export function createVad({ warmup = 0 } = {}) {
+  const st = { floor: null, rest: new Int16Array(0), sil: 0, win: [], winVoiced: 0, voicedTotal: 0, frames: 0 }
+  const winN = Math.round(HF.onsetWinMs / 20)
+  const push = (d, boost) => {
+    let f = st.floor
+    if (f === null) f = warmup && d <= -89 ? null : d
+    else if (st.frames < warmup) f = d > -89 ? Math.min(f, d) : f // digital silence (a cold mic's first blocks) never seeds it
+    else if (d < f) f = f * 0.6 + d * 0.4
+    else f += 0.005
+    st.floor = f
+    const v = f !== null && d > Math.max(f + 10 + boost, -62 + boost)
+    st.sil = v ? 0 : st.sil + 1
+    st.win.push(v ? 1 : 0)
+    st.winVoiced += v ? 1 : 0
+    if (st.win.length > winN) st.winVoiced -= st.win.shift()
+    if (v) st.voicedTotal++
+    st.frames++
+    return v
+  }
+  return {
+    state: st,
+    feed(pcm, boostDb = 0) {
+      let buf = pcm
+      if (st.rest.length) {
+        buf = new Int16Array(st.rest.length + pcm.length)
+        buf.set(st.rest, 0)
+        buf.set(pcm, st.rest.length)
+      }
+      const n = Math.floor(buf.length / VAD_FRAME) * VAD_FRAME
+      let frames = 0
+      let voiced = 0
+      for (let off = 0; off < n; off += VAD_FRAME) {
+        frames++
+        if (push(frameDb(buf, off, off + VAD_FRAME), boostDb)) voiced++
+      }
+      st.rest = buf.slice(n)
+      return { frames, voiced }
+    },
+    silMs: () => st.sil * 20,
+    onset: () => st.winVoiced * 20 >= HF.onsetMs,
+    reset() {
+      st.sil = 0
+      st.win = []
+      st.winVoiced = 0
+    }
+  }
+}
+// How long a pause ends a take: longer when the words so far trail off (copied from Hermes's voice-endpointing.ts).
+const TRAILING = new Set(['and', 'but', 'so', 'or', 'um', 'uh', 'the', 'a', 'an', 'to', 'of', 'because', 'with', 'for', 'if', 'that', 'like', 'then', 'my', 'your'])
+export function endSilenceMs(partial) {
+  const w = splitWords(partial)
+  const last = w.length ? normWord(w[w.length - 1]) : ''
+  return TRAILING.has(last) ? HF.endLongMs : HF.endMs
+}
+// One-letter slips allowed in words of 4+ letters ("scrach" = "scratch"); short words must match exactly.
+const near = (a, b) => {
+  if (a === b) return true
+  if (a.length < 4 || b.length < 4 || Math.abs(a.length - b.length) > 1) return false
+  let i = 0
+  let j = 0
+  let edits = 0
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      i++
+      j++
+      continue
+    }
+    if (++edits > 1) return false
+    if (a.length > b.length) i++
+    else if (b.length > a.length) j++
+    else {
+      i++
+      j++
+    }
+  }
+  return edits + (a.length - i) + (b.length - j) <= 1
+}
+export const phraseWords = s => splitWords(s).map(normWord).filter(Boolean)
+// Does `text` END with this phrase? -> index of the phrase's first word, or -1.
+function endsWithPhrase(words, phrase) {
+  const p = phraseWords(phrase)
+  if (!p.length || words.length < p.length) return -1
+  const at = words.length - p.length
+  for (let k = 0; k < p.length; k++) if (!near(words[at + k], p[k])) return -1
+  return at
+}
+// A voice command: the phrase must be the LAST words of the take and start right after a pause, i.e. at the take's
+// start (a take begins after silence) or at a pause snapshot (the preview's word count when the voice came back after
+// ≥ HF.pauseMs; the preview lags, so one word later still counts). "can you send it" in one breath is just text.
+// phrases: { send, cancel, stop } (empty = off). -> { kind, at } | null
+export function matchCommand(text, pauses, phrases) {
+  const words = phraseWords(text)
+  if (!words.length || !phrases) return null
+  for (const kind of ['stop', 'cancel', 'send']) {
+    const at = endsWithPhrase(words, phrases[kind])
+    if (at < 0) continue
+    if (at === 0 || (pauses || []).some(p => at === p || at === p + 1)) return { kind, at }
+  }
+  return null
+}
+// Remove the command phrase from the end of the final (punctuated) text: "Fix the tests. Send it." -> "Fix the
+// tests." Only trailing words that match the phrase are removed, never other words. -> { text, found }
+export function stripCommand(text, phrase) {
+  const s = String(text || '').trim()
+  const p = phraseWords(phrase)
+  if (!p.length || !s) return { text: s, found: false }
+  const toks = s.split(/\s+/)
+  const words = toks.map(normWord)
+  // trailing tokens that are punctuation only ("…", "-") don't count as words
+  let end = toks.length
+  while (end > 0 && !words[end - 1]) end--
+  const at = endsWithPhrase(words.slice(0, end), phrase)
+  if (at < 0) return { text: s, found: false }
+  const kept = toks.slice(0, at).join(' ').replace(/[\s,;:–—-]+$/, '')
+  return { text: kept, found: true }
+}
+// Whisper's usual output for near-silence or a breath. Only a take that is nothing but this is dropped (hands-free).
+// Only for takes with little voice (hfFinal): a clearly spoken "thank you" to Hermes is kept.
+const HALLUCINATIONS = new Set(['you', 'thank you', 'thank you very much', 'thanks for watching', 'thank you for watching', 'thank you so much for watching', 'subtitles by the amaraorg community', 'please subscribe'])
+export const isHallucination = text => {
+  const w = phraseWords(text)
+  return !w.length || HALLUCINATIONS.has(w.join(' '))
+}
+// Double-tap detector (Space taps with an empty composer): tap(now) is true on the second tap within `win` ms.
+export function createDoubleTap(win = 400) {
+  let last = -Infinity
+  return {
+    tap(now) {
+      if (now - last <= win) {
+        last = -Infinity
+        return true
+      }
+      last = now
+      return false
+    },
+    reset() {
+      last = -Infinity
+    }
+  }
+}
+// Spoken replies: the reply as plain speech (no code, links or markdown), cut to "speak at most".
+// max: 'two' (first two sentences) | 'para' (first paragraph) | 'all'.
+export function speakable(text, max = 'two') {
+  let t = String(text || '')
+  t = t.replace(/```[\s\S]*?(```|$)/g, ' (code) ')
+  t = t.replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+  t = t.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+  t = t.replace(/https?:\/\/\S+/g, ' link ')
+  t = t.replace(/`([^`]*)`/g, '$1')
+  t = t.replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+[.)])\s+/gm, '')
+  t = t.replace(/(\*\*|__|\*|_|~~)(?=\S)([\s\S]*?\S)\1/g, '$2')
+  t = t.replace(/^\s*\|.*\|\s*$/gm, ' ')
+  const paras = t.split(/\n\s*\n/).map(p => p.replace(/\s+/g, ' ').trim()).filter(Boolean)
+  if (!paras.length) return ''
+  if (max === 'para') return paras[0].slice(0, 4000)
+  const all = paras.join(' ')
+  if (max === 'all') return all.slice(0, 4000)
+  const sentences = all.match(/[^.!?]+(?:[.!?]+["')\]]*|$)/g) || [all]
+  return sentences.slice(0, 2).join(' ').replace(/\s+/g, ' ').trim().slice(0, 4000)
+}
+// The hands-free row's state: speaking > waiting (due, Hermes still replying) > sending (the pause bar) > listening.
+export function hfStatus({ speaking = false, waiting = false, sending = false, recording = false, busy = false } = {}) {
+  if (speaking) return { id: 'speaking', text: 'Speaking the reply (talk or press a key to stop)' }
+  if (waiting) return { id: 'waiting', text: 'Waiting for Hermes to finish, then sending' }
+  if (sending) return { id: 'sending', text: 'Sending after the pause' }
+  if (recording) return { id: 'hearing', text: 'Listening' }
+  if (busy) return { id: 'listening', text: 'Listening while Hermes replies' }
+  return { id: 'listening', text: 'Listening' }
+}
+// The echo guard: a take that only repeats what was just spoken (the speaker leaking into the mic) is dropped.
+export function isEcho(take, spoken) {
+  const a = phraseWords(take).join(' ')
+  const b = phraseWords(spoken).join(' ')
+  return a.split(' ').length >= 3 && !!b && b.includes(a)
+}
+
 export default {
   id: ID,
   name: 'Better Voice',
@@ -1012,8 +1274,9 @@ export default {
       saved = null
     }
     const firstRun = !saved || typeof saved !== 'object'
-    const prefs = atom(sanitize(firstRun ? { ...DEFAULTS, hideVoiceModeButton: HIDE_VOICE_BUTTON_ON_FIRST_RUN } : saved))
-    if (firstRun) {
+    const migrated = !firstRun && migrate(saved) !== saved
+    const prefs = atom(sanitize(firstRun ? { ...DEFAULTS, hideVoiceModeButton: HIDE_VOICE_BUTTON_ON_FIRST_RUN } : migrate(saved)))
+    if (firstRun || migrated) {
       try {
         ctx.storage.set('settings', prefs.get())
       } catch {
@@ -1021,6 +1284,23 @@ export default {
       }
     }
     const P = () => prefs.get()
+    // hands-free mode state (see the hands-free controller below). session: bumped on every start/stop, so a take
+    // or a callback from an earlier session never acts on a later one.
+    const hf = {
+      on: false,
+      session: 0,
+      target: 'main',
+      chat: { stored: null, addr: null },
+      vad: null,
+      lastVoice: 0, // the last kept take (the idle timeout counts from here)
+      warmAt: 0,
+      sentAt: 0, // its last send (a fresh draft that becomes a chat by that send is still the same conversation)
+      lastTake: null, // { text, addr, stored, target }: the last hands-free take that landed ("scratch that" alone removes it)
+      timer: 0,
+      speech: null, // { src, text, at }: a reply being spoken
+      spoken: null // { text, at }: the last reply spoken (echo guard)
+    }
+    const dbl = createDoubleTap(350)
 
     // ── styles ──
     const style = document.createElement('style')
@@ -1073,6 +1353,14 @@ export default {
       }
       html[data-lw-hide-voice] span:has(> button[aria-label="${START_VOICE_LABEL}"]){display:none !important}
       html[data-lw-hide-voice] button[aria-label="${START_VOICE_LABEL}"]{display:none !important}
+      html[data-lw-hide-voice] span:has(> button[aria-label="${PORTAL_VOICE_LABEL}"]){display:none !important}
+      html[data-lw-hide-voice] button[aria-label="${PORTAL_VOICE_LABEL}"]{display:none !important}
+      /* hands-free on, between takes: the mic shows its bars in the accent at the room's level; red while you talk */
+      html[data-lw="hf"] button[data-lw-mic]{color:var(--ui-accent,var(--color-primary)) !important}
+      html[data-lw="hf"] button[data-lw-mic] svg{scale:.25;opacity:0}
+      html[data-lw="hf"] button[data-lw-mic] .lw-wave>i{translate:0 0;opacity:1;height:calc(var(--lw-bw) + (var(--lw-bh) - var(--lw-bw)) * var(--lw-v))}
+      .lw-ic.lw-hf{color:var(--ui-accent,var(--color-primary));background:color-mix(in srgb,var(--ui-accent,var(--color-primary)) 14%,transparent)}
+      .lw-ic.lw-hf.lw-hot{color:#ef4444;background:rgba(239,68,68,.14)}
       .lw-rows{container-type:inline-size}
       .lw-meta{display:flex;align-items:flex-start;gap:.5rem;flex-shrink:0;margin-left:auto}
       .lw-txt{transition:color var(--lw-base) var(--lw-standard)}
@@ -1177,7 +1465,8 @@ export default {
     const syncLw = () => {
       if (S.recording) return
       if (S.takes.some(t => t.state === 'processing')) root.dataset.lw = 'busy'
-      else if (root.dataset.lw === 'busy') delete root.dataset.lw
+      else if (hf.on) root.dataset.lw = 'hf'
+      else if (root.dataset.lw === 'busy' || root.dataset.lw === 'hf') delete root.dataset.lw
     }
     subs.add(syncLw)
     // a motion token in ms, as the page resolves it (Hermes's live value in Portal, our fallback otherwise).
@@ -1385,9 +1674,11 @@ export default {
       // pre-roll ring (last ~500 ms) so a hold threshold never clips the first word
       m.ring.push(pcm)
       m.ringN += pcm.length
-      while (m.ringN - m.ring[0].length >= PREROLL_SAMPLES) m.ringN -= m.ring.shift().length
+      const keep = hf.on ? HF.prerollSamples : PREROLL_SAMPLES // hands-free: a longer pre-roll, the onset needs 200 ms of voice
+      while (m.ringN - m.ring[0].length >= keep) m.ringN -= m.ring.shift().length
       const t = S.recording
       if (t) append(t, pcm)
+      if (hf.on && hf.vad) hfAudio(pcm)
     }
 
     const ensureMic = () => {
@@ -1431,6 +1722,7 @@ export default {
           t.onended = () => {
             if (mic === m) {
               if (S.recording) stopTake('device')
+              hfStop('mic')
               closeMic()
             }
           }
@@ -1445,8 +1737,9 @@ export default {
 
     const scheduleWarmClose = () => {
       clearTimeout(warmTimer)
+      if (hf.on) return // an open hands-free mic stays open
       warmTimer = setTimeout(() => {
-        if (!S.recording) closeMic()
+        if (!S.recording && !hf.on) closeMic()
       }, WARM_MS)
     }
 
@@ -1499,13 +1792,18 @@ export default {
       refreshLevelEls()
       const tick = now => {
         const m = mic
-        if (!m || !S.recording || disposed) {
+        if (!m || !(S.recording || hf.on) || disposed) {
           raf = 0
           clearLevel()
           return
         }
         raf = requestAnimationFrame(tick)
         if (now - last < METER_MS) return
+        if (!S.recording && reducedMotion()) {
+          // hands-free between takes with reduced motion: the bars stay still
+          if (level) clearLevel()
+          return
+        }
         last = now
         m.an.getFloatTimeDomainData(buf)
         let sum = 0
@@ -1608,9 +1906,12 @@ export default {
     let stopWanted = false
     let discardWanted = false // Escape pressed while the mic was still warming up
 
-    const startTake = async (target, hold) => {
+    // opt.hf: a hands-free take (started by the voice-activity detector; ends on a pause, no per-take beeps)
+    const startTake = async (target, hold, opt = {}) => {
       if (!S.healthy || S.recording || starting) return false
+      stopSpeaking() // you're talking: a reply being read out stops at once
       const scope0 = scopeNow().key
+      const session0 = hf.session
       starting = true
       stopWanted = false
       discardWanted = false
@@ -1629,11 +1930,17 @@ export default {
         discardWanted = false
         return false
       }
+      if (opt.hf && (!hf.on || hf.session !== session0)) return false // hands-free stopped while the mic opened
       const t = newTake(target)
       t.hold = hold
+      if (opt.hf) hfMark(t)
       t.sel = captureSel(target)
-      cancelCountdown(sendKey(t.target, t.addr), '') // a new take for this chat restarts auto-send when it lands
-      beep('start')
+      const key = sendKey(t.target, t.addr)
+      const was = countdowns.get(key)
+      t.hfHadCd = !!was?.hf // a hands-free send was counting down: resumed if this take comes to nothing
+      if (was?.hf) t.hfPrevCd = { owner: was.owner, text: was.mustInclude } // ...for the same chat, with its draft guard
+      cancelCountdown(key, '') // a new take for this chat restarts auto-send when it lands
+      if (!opt.hf) beep('start')
       // pre-roll first, then live audio flows in through onAudio
       for (const c of m.ring) append(t, c)
       S.recording = t
@@ -1667,21 +1974,24 @@ export default {
       clearLevel()
       // put other audio back first, so the stop beep plays at the normal volume (capped wait; never blocks)
       const unduck = duck.stop()
-      if (why !== 'discard') {
+      if (why !== 'discard' && !t.hf) {
         if (unduck.held) Promise.race([unduck.done, sleep(300)]).then(() => beep('stop'))
         else beep('stop')
       }
       scheduleWarmClose()
-      if (t.n / 16000 < MIN_TAKE_S) {
-        // accidental tap/hold: drop it
+      if (t.n / 16000 < MIN_TAKE_S || (t.hf && why !== 'discard' && t.hfVoicedMs < HF.minVoicedMs && !phraseWords(t.partial).length)) {
+        // accidental tap/hold, or (hands-free) a cough or a door: drop it
         t.state = 'inserted'
         t.outcome = 'dropped'
         dropRemote(t)
         S.takes = S.takes.filter(x => x !== t)
         settleSends()
+        if (t.hf || t.hfHadCd) hfResume(t)
       } else {
         t.state = 'processing'
+        if (t.hf) hf.lastVoice = Date.now()
       }
+      if (hf.on) startMeter() // the bars keep following the room between hands-free takes
       notify()
     }
 
@@ -1768,6 +2078,7 @@ export default {
             if (r && typeof r.partial === 'string' && r.partial) t.partial = r.partial
             if (r && typeof r.confirmed === 'string') t.confirmed = r.confirmed // live corrections ('' / absent = none)
             else if (r) t.confirmed = ''
+            if (t.hf && t.state === 'recording') hfPreviewCmd(t)
             backoff = 500
             t.failSince = 0
             notify()
@@ -1989,6 +2300,7 @@ export default {
             if (disposed || t.aborted || t.state !== 'processing') return
             t.text = String(r.text || '').trim()
             if (P().removeFillers) t.text = removeFillers(t.text).trim()
+            if (t.hf) hfFinal(t)
             t.state = t.text ? 'ready' : 'empty'
             notify()
             return drain()
@@ -2184,10 +2496,12 @@ export default {
       for (const key of [...countdowns.keys()]) cancelCountdown(key)
     }
     // t: the take that just landed (its chat's owner + the text the draft must still hold when sent away)
-    const startCountdown = (target, addr, stored, t = null) => {
+    // opt: { delay (s), hf } — hands-free sends use their own pause and wait for Hermes to finish replying
+    const startCountdown = (target, addr, stored, t = null, opt = null) => {
       const key = sendKey(target, addr)
       const old = countdowns.get(key)
       if (old) old.stop?.()
+      const delay = opt?.delay ?? P().autoSendDelaySec
       const cd = {
         key,
         target,
@@ -2196,7 +2510,11 @@ export default {
         owner: t?.owner ?? old?.owner ?? null,
         extra: old?.extra || [], // takes that landed while away: not in the (unmounted) draft, sent with it
         mustInclude: t?.text ?? old?.mustInclude ?? '',
-        left: P().autoSendDelaySec,
+        left: delay,
+        total: delay,
+        hf: !!opt?.hf,
+        hfSession: opt?.hf ? hf.session : 0,
+        waiting: false, // hands-free: due, holding until Hermes finishes its reply (never interrupts it)
         stop: null,
         tick: Date.now()
       }
@@ -2215,8 +2533,18 @@ export default {
             cd.stop = ctx.setTimeout(step, 500)
             return
           }
+          if (act === 'here' && cd.hf && busyFor(addr)) {
+            // Hermes is still replying: the message waits (queued), then goes; talking meanwhile adds to it
+            if (!cd.waiting) {
+              cd.waiting = true
+              notify()
+            }
+            cd.stop = ctx.setTimeout(step, 400)
+            return
+          }
           countdowns.delete(key)
           notify() // drop the ring row
+          if (cd.hf && cd.hfSession === hf.session && hf.on && sameChat(cd, hf.chat)) hfSent(cd)
           if (act === 'away') return sendAway(cd) // its chat lost focus: send to it, never the chat on screen
           unpark(cd.extra.splice(0), true) // back in that chat before the switch check ran: land them first
           if (pendingFor(target, addr).length) return
@@ -2330,7 +2658,7 @@ export default {
     const parkAway = t => {
       t.state = 'inserted'
       t.outcome = 'away' // not 'inserted': a queued Enter-send must not fire on it
-      startCountdown(t.target, t.addr, t.stored, t)
+      startCountdown(t.target, t.addr, t.stored, t, t.hf ? { delay: P().hfSendAfterSec || 1, hf: true } : undefined)
       countdowns.get(sendKey(t.target, t.addr))?.extra.push(t)
     }
     // ONE inline row (latest wins) when a send away could not happen; cleared on return to that chat
@@ -2396,17 +2724,23 @@ export default {
       const list = justInserted
       justInserted = []
       settleSends()
-      if (!P().autoSend || disposed) return
+      if (disposed) return
       const seen = new Set()
       for (const t of list) {
+        // hands-free takes follow hands-free's own pause; push-to-talk takes the Auto-send setting
+        // a push-to-talk take that interrupted a hands-free send continues it
+        const hfT = !!t.hf || (t.hfHadCd && hf.on && sameChat(t, hf.chat))
+        if (hfT ? t.hfNoSend : !P().autoSend) continue
         // restored, in-place replacements, other chat: never auto-sent — unless its send was already scheduled
         // when the chat switched (t.away)
         if (t.restored || t.edited || (t.detached && !t.away)) continue
+        const delay = hfT ? (t.hfSendNow ? 1 : P().hfSendAfterSec) : P().autoSendDelaySec
+        if (hfT && !delay) continue // "Never": only "send it" or Enter sends
         const key = sendKey(t.target, t.addr)
         if (seen.has(key) || queues.has(key) || sending.has(key)) continue
         seen.add(key)
         if (pendingFor(t.target, t.addr).length) continue // not the last take for this composer
-        startCountdown(t.target, t.addr, t.stored, t)
+        startCountdown(t.target, t.addr, t.stored, hfT ? hfCdCarrier(t) : t, hfT ? { delay, hf: true } : undefined)
       }
     }
 
@@ -2482,7 +2816,10 @@ export default {
       const el = e.target
       if (!(el instanceof HTMLElement) || !el.closest(COMPOSER)) return
       const cd = countdowns.get(sendKey(targetOf(el), focusedSid()))
-      if (cd) cd.left = P().autoSendDelaySec
+      if (cd) {
+        cd.left = cd.total ?? P().autoSendDelaySec
+        cd.waiting = false
+      }
     }
 
     // ── insert at the caret / replace the highlighted text ──
@@ -2677,10 +3014,11 @@ export default {
         t.state = 'inserted'
         t.outcome = 'inserted'
         justInserted.push(t)
+        if (t.hf) hf.lastTake = { text: t.text, addr: t.addr, stored: t.stored, target: t.target }
         forScope(t, () => api(`/takes/${t.id}/ack`, { method: 'POST' }).catch(() => {}))
         return true
       }
-      if (t.away && P().autoSend && !sameChat(t, chatNow())) {
+      if (t.away && autoOn(t) && !sameChat(t, chatNow())) {
         // its send was scheduled when the chat switched and that chat's composer isn't on screen: the text rides
         // with the countdown (sent with the draft; acked once sent). A failed send lands it in the draft instead.
         parkAway(t)
@@ -2728,6 +3066,10 @@ export default {
               }
             } else if (t.state === 'failed' || t.state === 'empty' || t.state === 'cancelled') {
               if (t.state === 'empty') forScope(t, () => api(`/takes/${t.id}/ack`, { method: 'POST' }).catch(() => {}))
+              if (t.state === 'empty' && t.hf) {
+                if (t.hfSendNow) justInserted.push(t) // "send it" on its own: sends what is already in the draft
+                else if (!t.hfNoResume) hfResume(t)
+              }
               t.state = 'inserted'
               t.outcome = 'dropped'
             } else break // recording / processing: later takes wait for this one
@@ -2887,6 +3229,7 @@ export default {
       const now = chatNow()
       const moved = !sameChat(now, chatSeen)
       chatSeen = now
+      hfCheckChat(now)
       if (moved) {
         disarmHold()
         if (starting && !S.recording) discardWanted = true // the mic is still opening for the old chat
@@ -2900,7 +3243,7 @@ export default {
         } else if (fate === 'detach' && !t.detached) {
           t.detached = true
           // auto-send was armed for it: it still goes to its own chat once it lands (Tyler, send-after-switch)
-          t.away = !!P().autoSend && !t.restored && !t.edited
+          t.away = autoOn(t) && !t.restored && !t.edited
           changed = true
         }
       }
@@ -2939,6 +3282,14 @@ export default {
       }, 300) // let focus settle (a click into another tile moves it in steps)
     }
     const unlisten = []
+    // the hands-free row says "Listening while Hermes replies": re-render when the reply starts/ends
+    for (const a of [host.state?.busy, host.state?.busyBySession]) {
+      try {
+        if (typeof a?.listen === 'function') unlisten.push(a.listen(() => hf.on && notify()))
+      } catch {
+        /* atom unavailable */
+      }
+    }
     for (const a of [host.state?.focusedSessionOwner, host.state?.focusedStoredSessionId, host.state?.focusedSessionId, host.state?.profile, host.state?.connectionId]) {
       try {
         if (typeof a?.listen === 'function') unlisten.push(a.listen(onFocusChange))
@@ -2947,8 +3298,345 @@ export default {
       }
     }
     ctx.setInterval(() => {
-      if (!chatTimer && (S.recording || S.takes.length || countdowns.size || queues.size)) checkChat() // backstop: tile closed, missed event
+      if (!chatTimer && (S.recording || S.takes.length || countdowns.size || queues.size || hf.on)) checkChat() // backstop: tile closed, missed event
     }, 1000)
+
+    // ── hands-free mode: the mic stays open, each stretch of speech is a normal take, a pause sends ──
+    // Start/stop: its own key or mouse button (Settings), a tap on the mic, a Hermes keybinding, ⌘K, double-tap Space
+    // (optional), "stop listening". Takes reuse everything push-to-talk has (preview, ordered insert, ✕, Escape, Undo,
+    // recovery); sends reuse the auto-send countdown with hands-free's own pause, held while Hermes is replying.
+    // A chat switch stops it cleanly (the recording take is discarded like any other; scheduled sends still go to
+    // their own chat). Stopping it any other way leaves unsent text in the composer.
+    // Does a landed take of this kind get sent by itself? (push-to-talk: Auto-send; hands-free: its own pause)
+    const autoOn = t => (t.hf ? !t.hfNoSend && (P().hfSendAfterSec > 0 || !!t.hfSendNow) : !!P().autoSend)
+    const busyFor = addr => {
+      try {
+        return addr ? !!host.state.busyBySession.get()?.[addr] : !!host.state.busy.get()
+      } catch {
+        return false
+      }
+    }
+    const hfPhrases = () =>
+      P().hfCommands ? { send: P().hfSendPhrase, cancel: P().hfCancelPhrase, stop: P().hfStopPhrase } : null
+    const hfMark = t => {
+      t.hf = true
+      t.hfSession = hf.session
+      t.hfVoicedMs = HF.onsetMs // the onset that started it
+      t.hfPauses = [] // preview word counts where the voice came back after a pause (where a command may start)
+      t.hfCmd = null
+    }
+    const hfBegin = () => {
+      if (!hf.on || S.recording || starting || !S.healthy) return
+      if (!sameChat(hf.chat, chatNow())) return // checkChat stops it
+      if (tileGone({ target: hf.target })) hf.target = focusedTarget() // its tile closed; the chat is still on screen
+      startTake(hf.target, false, { hf: true })
+    }
+    // every mic block while hands-free is on
+    const hfAudio = pcm => {
+      const speaking = !!hf.speech
+      const silBefore = hf.vad.silMs()
+      const r = hf.vad.feed(pcm, speaking ? HF.speakBoostDb : 0)
+      if (!r.frames) return
+      const t = S.recording
+      if (t && t.hf) {
+        t.hfVoicedMs += r.voiced * 20
+        if (r.voiced && silBefore >= HF.pauseMs) t.hfPauses.push(phraseWords(t.partial).length)
+        const sil = hf.vad.silMs()
+        if (t.hfCmd && sil >= HF.cmdAfterMs) return hfEndTake(t)
+        if (sil >= endSilenceMs(t.partial)) stopTake('hf-pause')
+        return
+      }
+      if (t || starting) return // a push-to-talk take is recording (or one is starting)
+      if (speaking && Date.now() - hf.speech.at < HF.speakGraceMs) return
+      if (hf.vad.onset()) hfBegin() // talking over a spoken reply stops it (startTake)
+    }
+    // a command phrase heard in the live preview (it is acted on when the final text lands; the take ends sooner)
+    const hfPreviewCmd = t => {
+      const m = matchCommand(t.partial, t.hfPauses, hfPhrases())
+      t.hfCmd = m ? m.kind : null
+    }
+    const hfEndTake = t => {
+      stopTake('hf-command')
+      if (t.hfCmd === 'stop' && t.hfSession === hf.session) {
+        t.hfNoSend = true
+        hfStop('phrase')
+      }
+    }
+    // the final text of a hands-free take: commands are acted on and removed, near-silence and echo are dropped
+    const hfFinal = t => {
+      const ph = hfPhrases()
+      let kind = null
+      if (ph) {
+        const m = matchCommand(t.text, t.hfPauses, ph)
+        kind = m ? m.kind : t.hfCmd // the preview heard it but the final text lacks it: still act, keep the text
+        if (kind) t.text = stripCommand(t.text, ph[kind]).text
+      }
+      if (!kind && t.hfVoicedMs < 1200 && isHallucination(t.text)) t.text = ''
+      if (hf.spoken && Date.now() - hf.spoken.at < 15_000 && isEcho(t.text, hf.spoken.text)) t.text = ''
+      if (t.hfScratched) t.text = ''
+      if (kind === 'cancel') {
+        if (!t.text) hfScratch(t) // "scratch that" on its own: the previous hands-free take goes
+        t.text = '' // otherwise this take goes
+        t.hfNoResume = true // and the send that was counting down stays cancelled
+      } else if (kind === 'send') t.hfSendNow = true
+      else if (kind === 'stop') {
+        t.hfNoSend = true
+        if (hf.on && t.hfSession === hf.session) hfStop('phrase')
+      }
+    }
+    // "scratch that" alone: remove the previous hands-free take of this chat (still transcribing: drop it when it
+    // lands; already in the composer: take it back out if the draft still ends with it; never other text)
+    const hfScratch = t => {
+      const prev = S.takes
+        .filter(x => x !== t && x.hf && x.seq < t.seq && (x.addr ?? null) === (t.addr ?? null) && PENDING.has(x.state))
+        .sort((a, b) => b.seq - a.seq)[0]
+      if (prev) {
+        prev.hfScratched = true // still transcribing: its text is dropped when it lands
+        if (prev.state === 'ready') {
+          prev.text = ''
+          prev.state = 'empty'
+          prev.hfNoResume = true
+        }
+        return
+      }
+      const last = hf.lastTake
+      hf.lastTake = null
+      if (!last || !last.text || (last.addr ?? null) !== (t.addr ?? null)) return
+      const sid = sidOf(last.addr)
+      Promise.resolve()
+        .then(() => host.composer.getDraft(sid))
+        .then(d => {
+          if (typeof d !== 'string') return
+          const body = d.replace(/\s+$/, '')
+          if (!body.endsWith(last.text)) return // edited since: leave it
+          return host.composer.setDraft(sid, body.slice(0, body.length - last.text.length).replace(/\s+$/, ''))
+        })
+        .catch(() => {})
+    }
+    // a hands-free take came to nothing (a cough, "thank you"…): a send it interrupted counts down again
+    const hfResume = t => {
+      if (!t.hfHadCd || !hf.on || (t.hf && t.hfSession !== hf.session) || !(P().hfSendAfterSec > 0)) return
+      if (!sameChat(t, hf.chat)) return
+      const key = sendKey(t.target, t.addr)
+      if (countdowns.has(key) || pendingFor(t.target, t.addr).length) return
+      startCountdown(t.target, t.addr, t.stored, hfCdCarrier(t), { delay: P().hfSendAfterSec, hf: true })
+    }
+    // what a resumed / "send it"-only countdown carries: the interrupted send's owner and draft guard
+    const hfCdCarrier = t => ({ owner: t.hfPrevCd?.owner ?? t.owner ?? null, text: t.text || t.hfPrevCd?.text || '' })
+    // a hands-free message just went out
+    const hfSent = cd => {
+      hf.sentAt = Date.now()
+      hf.sentFromDraft = !cd.addr && !cd.stored
+      hf.lastTake = null // "scratch that" never reaches into a sent message
+      if (hf.on && !P().hfKeepListening) hfStop('sent') // one message, then off
+    }
+    const hfWarm = load => {
+      hf.warmAt = Date.now()
+      api('/keepwarm', { method: 'POST', body: { load: !!load }, timeoutMs: 5000 }).catch(() => {})
+    }
+    const hfTick = () => {
+      if (!hf.on || disposed) return
+      const now = Date.now()
+      if (!mic && !micOpening) return hfStop('mic')
+      if (!S.recording && now - hf.lastVoice > P().hfIdleMin * 60_000) return hfStop('idle')
+      if (now - hf.warmAt > 60_000) hfWarm(false) // an open hands-free mic counts as use: models stay loaded
+    }
+    // adopt: a take the mic tap already started (its first words are kept)
+    const hfStart = async (target = focusedTarget(), { adopt = null } = {}) => {
+      if (hf.on || disposed || !S.healthy) return false
+      hf.on = true
+      hf.session++
+      const mine = hf.session
+      hf.target = target || 'main'
+      hf.chat = chatNow()
+      hf.lastVoice = Date.now()
+      hf.sentAt = 0
+      hf.sentFromDraft = false
+      hf.lastTake = null
+      hf.vad = createVad({ warmup: 25 }) // 500 ms
+      dbl.reset()
+      notify()
+      try {
+        await ensureMic()
+      } catch {
+        if (hf.session === mine) {
+          hf.on = false
+          hf.vad = null
+          notify()
+          toast('Microphone unavailable for hands-free mode', 'warning')
+        }
+        return false
+      }
+      if (!hf.on || hf.session !== mine) return false
+      clearTimeout(warmTimer)
+      // the noise floor learns from the audio just before the start (the warm mic's pre-roll), then starts fresh
+      for (const c of mic?.ring || []) hf.vad.feed(c)
+      hf.vad.reset()
+      if (adopt && adopt === S.recording) hfMark(adopt)
+      else beep('start')
+      hfWarm(true) // load the engines now, before the first take
+      clearInterval(hf.timer)
+      hf.timer = setInterval(hfTick, 5000)
+      if (!raf) startMeter()
+      syncLw()
+      notify()
+      return true
+    }
+    // why: 'user' | 'phrase' | 'idle' | 'sent' | 'mic' | 'switch' | 'off'
+    const hfStop = (why = 'user') => {
+      if (!hf.on) return
+      const ended = hf.session
+      hf.on = false
+      hf.session++
+      clearInterval(hf.timer)
+      hf.timer = 0
+      stopSpeaking()
+      const t = S.recording
+      if (why !== 'switch') {
+        // stopped on purpose: what is unsent stays in the composer (decision 4). A chat switch instead keeps the
+        // sends already scheduled for that chat, and its recording take is discarded by the switch rule.
+        for (const x of S.takes) if (x.hf && x.hfSession === ended) x.hfNoSend = true
+        for (const cd of [...countdowns.values()]) if (cd.hf && sameChat(cd, hf.chat)) cancelCountdown(cd.key)
+        if (t && t.hf) stopTake('hf-stop')
+      }
+      hf.vad = null
+      if (why !== 'off') beep('stop')
+      scheduleWarmClose()
+      syncLw()
+      notify()
+    }
+    const hfToggle = () => (hf.on ? hfStop('user') : hfStart(focusedTarget()))
+    // chat focus moved: a fresh draft that just became a chat through hands-free's own send is the same conversation;
+    // anything else stops hands-free
+    const hfCheckChat = now => {
+      if (!hf.on || sameChat(hf.chat, now)) return
+      // the chat that send created is the one now focused and replying to it (an older chat you click is not)
+      const created =
+        !hf.chat.stored && !hf.chat.addr && hf.sentFromDraft && hf.sentAt && Date.now() - hf.sentAt < 10_000 && !!now.addr && busyFor(now.addr)
+      if (created) {
+        for (const t of S.takes) {
+          if (!t.hf || t.hfSession !== hf.session || t.addr || t.stored) continue
+          t.addr = now.addr
+          t.stored = now.stored
+          t.owner = t.owner || ownerNow()
+        }
+        // a send already counting down for the draft moves with it (the switch rule would cancel it otherwise)
+        for (const cd of [...countdowns.values()]) {
+          if (!cd.hf || cd.addr || cd.stored) continue
+          const left = Math.max(1, cd.left)
+          const carrier = { owner: ownerNow(), text: cd.mustInclude }
+          countdowns.delete(cd.key)
+          cd.stop?.()
+          startCountdown(cd.target, now.addr, now.stored, carrier, { delay: left, hf: true })
+        }
+        hf.chat = now
+        hf.sentFromDraft = false
+        return
+      }
+      hfStop('switch')
+    }
+
+    // ── spoken replies (off by default): macOS `say` on the gateway, played here so it stops the moment you talk ──
+    let speakSeq = 0
+    const stopSpeaking = () => {
+      speakSeq++
+      const s = hf.speech
+      hf.speech = null
+      if (!s) return
+      hf.spoken = { text: s.text, at: Date.now() }
+      try {
+        s.src.onended = null
+        s.src.stop()
+      } catch {
+        /* already ended */
+      }
+      notify()
+    }
+    const speakText = async text => {
+      stopSpeaking()
+      const mine = ++speakSeq
+      const live = () => mine === speakSeq && hf.on && !S.recording && !disposed
+      let r = null
+      try {
+        r = await api('/speak', { method: 'POST', body: { text }, timeoutMs: 40_000 })
+      } catch {
+        return // no `say` (not macOS) or it failed: replies just stay silent
+      }
+      if (!live() || !r || typeof r.audio !== 'string') return
+      try {
+        const bin = atob(r.audio)
+        const bytes = new Uint8Array(bin.length)
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+        beepCtx = beepCtx || new AudioContext()
+        if (beepCtx.state === 'suspended') await beepCtx.resume().catch(() => {})
+        const buf = await beepCtx.decodeAudioData(bytes.buffer)
+        if (!live()) return
+        const src = beepCtx.createBufferSource()
+        src.buffer = buf
+        src.connect(beepCtx.destination)
+        src.onended = () => {
+          if (hf.speech?.src !== src) return
+          hf.speech = null
+          hf.spoken = { text, at: Date.now() }
+          notify()
+        }
+        hf.speech = { src, text, at: Date.now() }
+        src.start()
+        notify()
+      } catch {
+        hf.speech = null
+      }
+    }
+    // a reply finished in the hands-free chat: read it out (Settings → Sound → Spoken replies)
+    const hfReply = ev => {
+      if (!hf.on || !P().speakReplies || disposed) return
+      const now = chatNow()
+      const sid = ev?.session_id
+      if (!sid || !sameChat(hf.chat, now) || sid !== now.addr) return
+      const text = speakable(ev?.payload?.text || ev?.payload?.rendered || '', P().speakMax)
+      if (text) speakText(text)
+    }
+    try {
+      const on = typeof ctx.onEvent === 'function' ? ctx.onEvent : host.onEvent
+      if (typeof on === 'function') on('message.complete', hfReply)
+    } catch {
+      /* no event tap: spoken replies stay off */
+    }
+    ctx.register({
+      id: 'handsfree',
+      area: PALETTE_AREA,
+      data: {
+        id: 'better-voice.handsfree',
+        label: 'Better Voice: start/stop hands-free',
+        keywords: ['dictation', 'voice', 'hands-free', 'handsfree', 'conversation', 'listen'],
+        run: () => hfCommand()
+      }
+    })
+    // Hermes Settings → Keybindings lists it (unbound by default): a chord of your choice starts/stops hands-free
+    try {
+      ctx.register({
+        id: 'handsfree-key',
+        area: 'keybinds', // KEYBINDS_AREA (sdk/index.ts); a string so older hosts without the export still load
+        data: { id: 'better-voice.handsfree', category: 'composer', defaults: [], label: 'Better Voice: start/stop hands-free', run: () => hfCommand() }
+      })
+    } catch {
+      /* older host: the palette entry and the start/stop key still work */
+    }
+    // palette / keybinding: hands-free off in Settings -> one actionable note (opens the settings)
+    const hfCommand = () => {
+      if (hf.on) return hfStop('user')
+      if (!P().handsFree) {
+        return toast('Hands-free mode is off', 'info', {
+          action: {
+            label: 'Settings',
+            onClick: () => {
+              if (hasSettingsPage && typeof pluginSettingsHref === 'function') host.navigate(pluginSettingsHref(PLUGIN_ID))
+            }
+          }
+        })
+      }
+      hfStart(focusedTarget())
+    }
 
     // ── gestures ──
     // One hold gesture at a time. It remembers the key/button that armed it, so changing the trigger in settings
@@ -2961,10 +3649,12 @@ export default {
     const releaseHold = () => {
       if (!hold) return
       clearTimeout(hold.timer)
-      const { started, tapSpace } = hold
+      const { started, tapSpace, kind, code, emptyBox } = hold
       hold = null
       if (started) stopTake('release')
       else if (tapSpace) document.execCommand('insertText', false, ' ') // it was a plain space tap: type it over the highlight like normal
+      else if (kind === 'key' && code === 'Space' && emptyBox && P().handsFree && P().hfDoubleSpace && dbl.tap(Date.now()))
+        hfToggle() // double-tap Space in an empty composer (Settings → Hands-free, off by default)
     }
     const disarmHold = () => {
       if (hold && !hold.started) {
@@ -2988,8 +3678,19 @@ export default {
       e.stopImmediatePropagation()
     }
 
+    let hfKey = null // the hands-free start/stop key while it is down (its keyup is eaten too)
     const onKeyDown = e => {
-      if (!S.healthy || capturing) return
+      if (capturing) return
+      if (hf.speech) stopSpeaking() // any key stops a reply being read out
+      const ht = P().handsFree ? P().hfTrigger : null
+      if (ht && ht.kind === 'key' && e.code === ht.code && !otherMods(e, ht.code) && !e.isComposing) {
+        // the start/stop key works anywhere in the window, not only in a composer
+        eat(e)
+        hfKey = e.code
+        if (!e.repeat) hfToggle()
+        return
+      }
+      if (!S.healthy) return
       if (hold && hold.kind === 'key' && !hold.started && e.code !== hold.code) {
         disarmHold() // any other key first = typing / a shortcut, not a hold
         return
@@ -3026,6 +3727,7 @@ export default {
         el = box
         redirected = true
       }
+      const emptyBox = !(el.textContent || '').trim()
       if (e.repeat || S.recording) return
       const target = targetOf(el)
       if (code !== 'Space') {
@@ -3036,7 +3738,7 @@ export default {
       }
       if (redirected) {
         eat(e) // the space never reaches the composer, so there is nothing to undo
-        armHold({ kind: 'key', code }, target, P().holdDelayMs)
+        armHold({ kind: 'key', code, emptyBox }, target, P().holdDelayMs)
         return
       }
       const nonEmpty = (el.textContent || '').trim() !== ''
@@ -3049,7 +3751,7 @@ export default {
       }
       if (!nonEmpty) eat(e)
       const before = el.textContent || ''
-      armHold({ kind: 'key', code }, target, P().holdDelayMs + (nonEmpty ? 100 : 0), () => {
+      armHold({ kind: 'key', code, emptyBox }, target, P().holdDelayMs + (nonEmpty ? 100 : 0), () => {
         if (nonEmpty) {
           const now = el.textContent || ''
           const typedSpace = now.length === before.length + 1 && /[ \u00a0]$/.test(now)
@@ -3059,6 +3761,10 @@ export default {
     }
 
     const onKeyUp = e => {
+      if (hfKey && e.code === hfKey) {
+        hfKey = null
+        return eat(e)
+      }
       if (!hold || hold.kind !== 'key' || e.code !== hold.code) return
       eat(e)
       releaseHold()
@@ -3069,6 +3775,15 @@ export default {
     // mouseup + auxclick are eaten too (Linux middle-paste, link middle-click).
     const onMouseDown = e => {
       if (capturing) return
+      if (hf.speech) stopSpeaking()
+      const ht = P().handsFree ? P().hfTrigger : null
+      if (ht && ht.kind === 'mouse' && e.button === ht.button) {
+        // the start/stop button works anywhere in the window; no autoscroll/back/paste on its release
+        eat(e)
+        swallow = { button: e.button, until: Date.now() + 1000 }
+        hfToggle()
+        return
+      }
       if (hold && hold.kind === 'mouse' && e.button === hold.button) return eat(e)
       if (!S.healthy || !mouseTriggerFor(P(), e.button)) return
       const box = composerFormOf(e.target)
@@ -3106,7 +3821,13 @@ export default {
       e.preventDefault()
       e.stopImmediatePropagation()
       const target = targetOf(btn)
-      micG = { target, at: Date.now(), wasRecording: !!S.recording }
+      if (hf.on) {
+        micG = { target, at: Date.now(), hfStop: true } // a tap on the mic stops hands-free
+        return
+      }
+      // hands-free on in Settings: a TAP starts hands-free (keeping what this take already heard); a hold is still
+      // push-to-talk
+      micG = { target, at: Date.now(), wasRecording: !!S.recording, hf: !S.recording && P().handsFree && P().hfMicTap }
       if (!micG.wasRecording) {
         ensureMic().catch(() => {})
         startTake(target, false)
@@ -3117,8 +3838,17 @@ export default {
       if (!micG) return
       const g = micG
       micG = null
+      if (g.hfStop) return hfStop('user')
       const held = Date.now() - g.at >= P().holdDelayMs
       if (g.wasRecording || held) stopTake('release')
+      else if (g.hf) {
+        const t = S.recording
+        if (t && t.target === g.target && !t.hf) hfStart(g.target, { adopt: t })
+        else {
+          if (starting && !S.recording) discardWanted = true // still opening: hands-free's own detector takes over
+          hfStart(g.target)
+        }
+      }
       // quick tap while idle: stays recording (toggle mode); the next tap stops it
     }
 
@@ -3138,7 +3868,9 @@ export default {
       const di = dictItem(e)
       if (di) {
         eat(e)
-        if (S.recording) stopTake('release')
+        if (hf.on) hfStop('user')
+        else if (S.recording) stopTake('release')
+        else if (P().handsFree && P().hfMicTap) hfStart(targetOf(di.trig))
         else {
           ensureMic().catch(() => {})
           startTake(targetOf(di.trig), false)
@@ -3150,8 +3882,10 @@ export default {
       e.preventDefault()
       e.stopImmediatePropagation()
       if (e.detail === 0) {
-        // keyboard activation (Enter/Space on the focused button): plain toggle
-        if (S.recording) stopTake('release')
+        // keyboard activation (Enter/Space on the focused button): plain toggle (hands-free when that is on)
+        if (hf.on) hfStop('user')
+        else if (S.recording) stopTake('release')
+        else if (P().handsFree && P().hfMicTap) hfStart(targetOf(btn))
         else startTake(targetOf(btn), false)
       }
     }
@@ -3417,8 +4151,9 @@ export default {
       const sendRows = target
         ? [...countdowns.values()].filter(cd => cd.target === target && sameChat(cd, focusedChat)).map(cd => {
             // sends after delay+1 ticks of the countdown loop; fill the bottom bar over exactly that time
-            const total = P().autoSendDelaySec + 1
-            const lin = Math.max(0, Math.min(1, (P().autoSendDelaySec - cd.left + (Date.now() - cd.tick) / 1000) / total))
+            const len = cd.total ?? P().autoSendDelaySec
+            const total = len + 1
+            const lin = cd.waiting ? 1 : Math.max(0, Math.min(1, (len - cd.left + (Date.now() - cd.tick) / 1000) / total))
             const fill = animOn() ? sendFill(lin) : lin
             return jsxs('div', {
               key: 'send-' + cd.key,
@@ -3428,8 +4163,8 @@ export default {
               style: { position: 'relative', overflow: 'hidden' },
               children: [
                 jsx('span', { key: 'p', className: 'lw-prog lw-acc-bg', 'aria-hidden': 'true', style: { transform: `scaleX(${fill})` } }),
-                jsx('span', { key: 't', className: 'min-w-0 flex-1 font-medium text-foreground/85', children: 'Auto-sending' }),
-                jsx('span', { key: 'h', className: 'shrink-0 text-[0.6875rem] text-muted-foreground/70', children: 'record again to keep going' }),
+                jsx('span', { key: 't', className: 'min-w-0 flex-1 font-medium text-foreground/85', children: cd.waiting ? 'Sends when Hermes finishes replying' : cd.hf ? 'Sending' : 'Auto-sending' }),
+                jsx('span', { key: 'h', className: 'shrink-0 text-[0.6875rem] text-muted-foreground/70', children: cd.hf ? 'keep talking to add to it' : 'record again to keep going' }),
                 jsx('button', {
                   key: 'c',
                   type: 'button',
@@ -3573,7 +4308,54 @@ export default {
               ]
             })
           : null
-      return jsx('div', { ref, 'data-lw-bar': '', style: { display: 'contents' }, children: [offRow, bar, ...sendRows, ...awayRows] })
+      // hands-free: one always-visible state row in its composer (listening / sending / waiting / speaking) with a ✕
+      let hfRow = null
+      if (target && hf.on && target === hf.target && sameChat(hf.chat, focusedChat)) {
+        const rec = !!(S.recording && S.recording.hf)
+        const cd = [...countdowns.values()].find(c => c.hf && c.target === target && sameChat(c, focusedChat))
+        const st = hfStatus({ speaking: !!hf.speech, waiting: !!cd?.waiting, sending: !!cd, recording: rec, busy: busyFor(focusedChat.addr) })
+        const ht = P().hfTrigger
+        const stopHint = [ht ? triggerLabel(ht) : '', P().hfCommands && P().hfStopPhrase ? `“${P().hfStopPhrase}”` : '']
+          .filter(Boolean)
+          .join(' or ')
+        hfRow = jsxs('div', {
+          key: 'hf',
+          role: 'status',
+          'aria-live': 'polite',
+          'aria-label': `Hands-free: ${st.text}`,
+          className: 'lw-row lw-rw mr-10 mb-2 flex items-center gap-2 rounded-xl border border-border/55 bg-muted/55 px-3 py-1.5 text-xs text-muted-foreground',
+          children: [
+            jsx('div', {
+              key: 'i',
+              className: 'lw-ic lw-hf flex size-5 shrink-0 items-center justify-center rounded-full' + (rec ? ' lw-hot' : ''),
+              children: [jsx(MicIcon, {}, 'mic'), jsx(WaveIcon, {}, 'wave')]
+            }),
+            jsxs('span', {
+              key: 't',
+              className: 'min-w-0 flex-1 truncate',
+              children: [jsx('span', { key: 'a', className: 'lw-acc font-medium', children: 'Hands-free' }, 'a'), ` · ${st.text}`]
+            }),
+            stopHint ? jsx('span', { key: 'h', className: 'shrink-0 text-[0.6875rem] text-muted-foreground/70', children: `${stopHint} stops` }) : null,
+            jsx('button', {
+              key: 'c',
+              type: 'button',
+              'aria-label': 'Stop hands-free',
+              title: 'Stop hands-free (unsent text stays in the composer)',
+              className: 'pointer-events-auto -mr-1 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground hover:bg-foreground/10 hover:text-foreground',
+              style: { pointerEvents: 'auto' },
+              onPointerDown: e => e.stopPropagation(),
+              onMouseDown: e => e.stopPropagation(),
+              onClick: e => {
+                e.preventDefault()
+                e.stopPropagation()
+                hfStop('user')
+              },
+              children: jsx(XIcon, {})
+            })
+          ]
+        })
+      }
+      return jsx('div', { ref, 'data-lw-bar': '', style: { display: 'contents' }, children: [offRow, hfRow, bar, ...sendRows, ...awayRows] })
     }
     ctx.register({ id: 'bar', area: 'composer.top', order: 0, render: () => jsx(VoiceBar, {}) })
 
@@ -3609,9 +4391,11 @@ export default {
       // a not-yet-started hold of the old trigger is dropped; a started one still ends on its own key/button
       if (!sameTrigger(prev.trigger, next.trigger) || !sameOptTrigger(prev.trigger2, next.trigger2)) disarmHold()
       if (prev.duckOthers && !next.duckOthers) duck.stop() // turned off mid-take: put the volume back now
-      if (prev.autoSend && !next.autoSend) cancelAllCountdowns()
+      if (prev.autoSend && !next.autoSend) for (const cd of [...countdowns.values()]) if (!cd.hf) cancelCountdown(cd.key)
       if (next.autoSendDelaySec < prev.autoSendDelaySec)
-        for (const cd of countdowns.values()) cd.left = Math.min(cd.left, next.autoSendDelaySec)
+        for (const cd of countdowns.values()) if (!cd.hf) cd.left = Math.min(cd.left, next.autoSendDelaySec)
+      if (prev.handsFree && !next.handsFree) hfStop('user') // turned off in Settings
+      if (!next.speakReplies) stopSpeaking()
       notify() // re-render rows (live preview)
     }
     const seg = (value, choices, unit, onPick) =>
@@ -3625,13 +4409,16 @@ export default {
       /^(Shift|CapsLock)/.test(code)
         ? 'Shift and Caps Lock are used while typing; pick another key.'
         : 'That key types or edits text; pick a modifier (e.g. right ⌥/⌘), an F-key, or a mouse button.'
-    // slot 'trigger' (required, resets to Space) or 'trigger2' (optional, Clear = none). Neither may equal the other.
-    const dupNote = (slot, trig) =>
-      `${triggerLabel(trig)} is already the ${slot === 'trigger2' ? 'hold-to-talk' : 'second'} trigger; pick another.`
+    // slot 'trigger' (required, resets to Space), 'trigger2' (optional, Clear = none) or 'hfTrigger' (hands-free
+    // start/stop, optional, never Space). No slot may equal another.
+    const SLOT_NAMES = { trigger: 'hold-to-talk trigger', trigger2: 'second trigger', hfTrigger: 'hands-free start/stop key' }
+    const takenBy = (p, slot, trig) =>
+      ['trigger', 'trigger2', 'hfTrigger'].find(s => s !== slot && p[s] && sameTrigger(p[s], trig)) || null
+    const dupNote = (slot, trig, p = P()) =>
+      `${triggerLabel(trig)} is already the ${SLOT_NAMES[takenBy(p, slot, trig)] || 'other trigger'}; pick another.`
     function TriggerPicker({ slot = 'trigger' }) {
       const p = useValue(prefs)
-      const second = slot === 'trigger2'
-      const other = second ? p.trigger : p.trigger2
+      const second = slot !== 'trigger' // optional slots: Clear = none
       const [listening, setListening] = useState(false)
       const [note, setNote] = useState('')
       useEffect(() => {
@@ -3641,8 +4428,9 @@ export default {
         const done = () => setListening(false)
         const take = trig => {
           const cur = P()
-          const taken = second ? cur.trigger : cur.trigger2
-          if (taken && sameTrigger(trig, taken)) return setNote(dupNote(slot, trig)) // keep listening
+          if (takenBy(cur, slot, trig)) return setNote(dupNote(slot, trig, cur)) // keep listening
+          if (slot === 'hfTrigger' && trig.kind === 'key' && trig.code === 'Space')
+            return setNote('Space types and is the hold-to-talk key; pick another key, or turn on double-tap Space below.')
           setNote('')
           update({ [slot]: trig })
           done()
@@ -3718,8 +4506,8 @@ export default {
                     onClick: () => {
                       setNote('')
                       if (listening) return setListening(false)
-                      if (second) return update({ trigger2: null })
-                      if (other && sameTrigger(other, SPACE_TRIGGER)) return setNote(dupNote(slot, SPACE_TRIGGER))
+                      if (second) return update({ [slot]: null })
+                      if (takenBy(P(), slot, SPACE_TRIGGER)) return setNote(dupNote(slot, SPACE_TRIGGER))
                       update({ trigger: { ...SPACE_TRIGGER } })
                     },
                     children: listening ? 'Cancel' : second ? 'Clear' : 'Reset to Space'
@@ -4205,6 +4993,126 @@ export default {
                 ])
           ]
 
+    // a voice command phrase: saved on Enter or when the field loses focus; empty = that command is off
+    function PhraseInput({ k, label }) {
+      const p = useValue(prefs)
+      const [v, setV] = useState(p[k])
+      useEffect(() => setV(p[k]), [p[k]])
+      const commit = () => {
+        const c = cleanPhrase(v)
+        setV(c)
+        if (c !== P()[k]) update({ [k]: c })
+      }
+      return jsx('input', {
+        type: 'text',
+        value: v,
+        maxLength: PHRASE_MAX,
+        placeholder: 'off',
+        spellCheck: false,
+        'aria-label': label,
+        className: 'h-8 w-44 rounded-md border border-border bg-background px-2 text-xs',
+        onChange: e => setV(e.target.value),
+        onBlur: commit,
+        onKeyDown: e => {
+          if (e.key === 'Enter') {
+            e.preventDefault()
+            commit()
+          }
+        }
+      })
+    }
+    const hfRows = p => [
+      jsx(ToggleRow, {
+        key: 'hf',
+        label: 'Hands-free mode',
+        description:
+          'Start it once and talk: Better Voice keeps listening, puts each thing you say in the composer and sends ' +
+          'after you pause, across turns, until you stop it. Hold-to-talk works as before. The microphone stays on ' +
+          '(macOS shows its mic indicator) while hands-free is on.',
+        checked: p.handsFree,
+        onChange: on => update({ handsFree: on })
+      }),
+      Nested('hfKids', p.handsFree, [
+        jsx(ListRow, {
+          key: 'hfTrigger',
+          title: 'Start/stop key',
+          description:
+            'Tap to turn hands-free on or off, anywhere in the window. A key (right ⌥/⌘/⌃, F-keys) or a mouse button; ' +
+            'it must differ from your hold-to-talk triggers. For a key combination, use Hermes Settings → Keybindings → ' +
+            '"Better Voice: start/stop hands-free". ⌘K has it too.',
+          action: jsx(TriggerPicker, { slot: 'hfTrigger' })
+        }),
+        jsx(ToggleRow, {
+          key: 'hfMic',
+          label: 'Tap the mic to start',
+          description: 'A tap on the composer mic starts (and stops) hands-free; holding it is still push-to-talk.',
+          checked: p.hfMicTap,
+          onChange: on => update({ hfMicTap: on })
+        }),
+        jsx(ToggleRow, {
+          key: 'hfDouble',
+          label: 'Double-tap Space to start',
+          description: 'Two quick Space taps in an empty composer start or stop hands-free.',
+          checked: p.hfDoubleSpace,
+          onChange: on => update({ hfDoubleSpace: on })
+        }),
+        jsx(ListRow, {
+          key: 'hfSend',
+          title: 'Send after a pause of',
+          description:
+            'How long you stay quiet before the message sends (a bar fills first). Talk again before it fills and your ' +
+            'words are added to the same message. While Hermes is still replying the message waits and goes right ' +
+            'after; it never interrupts the reply. Never = only "send it" or Enter sends.',
+          action: jsx(SegmentedControl, {
+            value: String(p.hfSendAfterSec),
+            options: HF_SEND_CHOICES.map(n => ({ id: String(n), label: n ? `${n} s` : 'Never' })),
+            onChange: v => update({ hfSendAfterSec: Number(v) })
+          })
+        }),
+        jsx(ToggleRow, {
+          key: 'hfKeep',
+          label: 'Keep listening after Hermes replies',
+          description: 'Off: hands-free turns itself off after sending one message.',
+          checked: p.hfKeepListening,
+          onChange: on => update({ hfKeepListening: on })
+        }),
+        jsx(ListRow, {
+          key: 'hfIdle',
+          title: 'Turn off after',
+          description: 'Hands-free turns itself off after this long without you saying anything.',
+          action: seg(p.hfIdleMin, HF_IDLE_CHOICES, ' min', n => update({ hfIdleMin: n }))
+        }),
+        jsx(ToggleRow, {
+          key: 'hfCmd',
+          label: 'Voice commands',
+          description:
+            'Say a phrase on its own, after a short pause, as the last thing you say. It is removed from your message. ' +
+            'Clear a phrase to turn that command off.',
+          checked: p.hfCommands,
+          onChange: on => update({ hfCommands: on })
+        }),
+        Nested('hfCmdKids', p.hfCommands, [
+          jsx(ListRow, {
+            key: 'hfSendP',
+            title: 'Send now',
+            description: 'Sends the message straight away (a short bar you can still cancel).',
+            action: jsx(PhraseInput, { k: 'hfSendPhrase', label: 'Send phrase' })
+          }),
+          jsx(ListRow, {
+            key: 'hfCancelP',
+            title: 'Discard',
+            description: 'Throws away what you just said. Said on its own, it removes the previous thing you said.',
+            action: jsx(PhraseInput, { k: 'hfCancelPhrase', label: 'Discard phrase' })
+          }),
+          jsx(ListRow, {
+            key: 'hfStopP',
+            title: 'Stop listening',
+            description: 'Turns hands-free off; anything unsent stays in the composer.',
+            action: jsx(PhraseInput, { k: 'hfStopPhrase', label: 'Stop phrase' })
+          })
+        ])
+      ])
+    ]
     function SettingsPage() {
       const p = useValue(prefs)
       return jsxs('div', {
@@ -4233,6 +5141,7 @@ export default {
             action: seg(p.holdDelayMs, HOLD_CHOICES, ' ms', n => update({ holdDelayMs: n }))
           })
           ]),
+          Section('sHands', 'Hands-free', hfRows(p)),
           Section('sEngines', 'Engines', [jsx(Engines, { key: 'engines' })]),
           Section('sSound', 'Sound', [
           jsx(ListRow, {
@@ -4253,7 +5162,32 @@ export default {
               }
             })
           }),
-          ...duckRows(p)
+          ...duckRows(p),
+          jsx(ToggleRow, {
+            key: 'speak',
+            label: 'Spoken replies',
+            description:
+              "Read Hermes's answers aloud in hands-free mode, with this Mac's own voice (macOS say: nothing to download). " +
+              'It stops the moment you talk or press a key.',
+            checked: p.speakReplies,
+            onChange: on => update({ speakReplies: on })
+          }),
+          Nested('speakKids', p.speakReplies, [
+            jsx(ListRow, {
+              key: 'speakMax',
+              title: 'Speak at most',
+              description: 'Long answers are cut here; the full reply is always in the chat.',
+              action: jsx(SegmentedControl, {
+                value: p.speakMax,
+                options: [
+                  { id: 'two', label: '2 sentences' },
+                  { id: 'para', label: '1 paragraph' },
+                  { id: 'all', label: 'Everything' }
+                ],
+                onChange: v => update({ speakMax: v })
+              })
+            })
+          ])
           ]),
           Section('sText', 'Text', [
           jsx(ToggleRow, {
@@ -4328,7 +5262,9 @@ export default {
           jsx(ToggleRow, {
             key: 'hide',
             label: 'Hide voice-conversation button',
-            description: 'Hide the composer\'s "Start voice conversation" button so it is not confused with dictation.',
+            description:
+              'Hide Hermes\'s own voice-mode button ("Start voice conversation", or "Talk to Hermes" in the redesigned ' +
+              'composer). Better Voice hands-free replaces it; Hermes\'s voice shortcut (Ctrl+B) still opens it.',
             checked: p.hideVoiceModeButton,
             onChange: on => update({ hideVoiceModeButton: on })
           })
@@ -4376,6 +5312,12 @@ export default {
 
     ctx.onDispose(() => {
       disposed = true
+      try {
+        hfStop('off')
+      } catch {
+        hf.on = false
+      }
+      clearInterval(hf.timer)
       duck.stop() // release now; the lease restores it anyway if this never arrives
       root.removeAttribute('data-lw-hide-voice')
       root.removeAttribute('data-lw-anim')

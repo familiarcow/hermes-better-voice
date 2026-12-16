@@ -2249,6 +2249,20 @@ class Engine:
             self.turbo.prewarm()
         threading.Thread(target=run, daemon=True, name='better-voice-load').start()
 
+    def keep_warm(self, load=False):
+        """Hands-free mode: an open hands-free mic is active use even between takes. Restart the idle clock of every
+        loaded model (idle preview workers and subprocess final workers), so Unload when idle never lets go of them
+        mid-conversation; load=True (hands-free just turned on) also loads the final engine now, before the first take."""
+        now = time.monotonic()
+        with self.pool.lock:
+            for w in self.pool.workers:
+                if w.take is None:
+                    w.last_used = now
+        self.turbo.touch()
+        if load:
+            threading.Thread(target=self.turbo.prewarm, daemon=True, name='better-voice-handsfree-load').start()
+        return {'ok': True, 'loading': bool(load)}
+
     def get(self, take_id):
         with self.lock:
             return self.takes.get(take_id)

@@ -267,6 +267,42 @@ async def duck_release(request: Request):
         return _bad('volume_failed', 500, detail=str(ex)[:200])
 
 
+# ── hands-free mode ──
+@router.post('/keepwarm')
+async def keep_warm(request: Request):
+    """An open hands-free mic counts as use: restart the models' idle clock; {load: true} also loads the final engine."""
+    b = await _json(request)
+    return await asyncio.to_thread(_engine().keep_warm, b.get('load') is True)
+
+
+def _speak_mod():
+    m = sys.modules.get('_better_voice_speak')
+    if m is None:
+        path = Path(__file__).resolve().with_name('speak.py')
+        spec = importlib.util.spec_from_file_location('_better_voice_speak', path)
+        m = importlib.util.module_from_spec(spec)
+        sys.modules['_better_voice_speak'] = m
+        spec.loader.exec_module(m)
+    return m
+
+
+@router.post('/speak')
+async def speak(request: Request):
+    """Spoken replies (off by default): {text} -> {audio: base64 WAV}. macOS `say` only; nothing is played here."""
+    import base64
+    m = _speak_mod()
+    if not m.supported():
+        return _bad('unsupported', 501, platform=sys.platform)
+    b = await _json(request)
+    if not m.clean(b.get('text')):
+        return _bad('empty_text')
+    try:
+        wav = await asyncio.to_thread(m.synth, b.get('text'), b.get('rate'))
+    except RuntimeError as ex:
+        return _bad(str(ex)[:40], 500)
+    return {'format': 'wav', 'audio': base64.b64encode(wav).decode('ascii')}
+
+
 @router.get('/takes')
 async def list_takes(client_id: str = '', unacked: int = 1):
     """Orphan-recovery listing: [{take_id, state, text (done takes only), created}], oldest first, no audio.
