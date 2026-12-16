@@ -12,6 +12,14 @@ dashboard/plugin_api.py). No network. Local only.
   respawned on timeout) or InProcessFasterWhisper (the vendored vendor/local_stt.py), which is also the fallback.
 - Every ended take is spooled to $HERMES_HOME/better-voice/spool/<id>.wav (0600) BEFORE it is queued, and
   unacked spool files are re-queued on engine start.
+- Shared engine (shared_engine.py): the model worker processes (preview + subprocess final) run in ONE daemon per user,
+  shared by every Hermes profile, instead of one copy per profile's plugin host. _open_proc() swaps the Popen for a
+  connection to it; everything else here (takes, spool, ETA, history, config) stays in this profile's process. Each
+  request carries its own language/prompt; the daemon keeps nothing between requests. If the daemon cannot be used,
+  the workers run here as before.
+- Load on demand: a take's creation starts the preview model, then the final one, while the user talks; both are
+  let go after this profile's idle window (Settings > Engines > Unload when idle; stt.better_voice.idle_unload_minutes
+  wins).
 """
 import copy
 import importlib.util
@@ -60,8 +68,9 @@ EST_NO_SPEECH_S = 0.3                 # less speech than this (energy VAD): an e
 EST_EMPTY_S = 0.05                    # ...in about this long
 EST_MIN_DECODE_S = 0.05               # a decode faster than this found no speech: not a timing sample
 WEDGED_SLOT_TIMEOUT_S = 2             # slot wait while an earlier decode is wedged (fail fast to 'busy')
-IDLE_UNLOAD_LOW_RAM_MIN = 10          # low-RAM Macs: stop an idle subprocess final worker after this many minutes
-IDLE_UNLOAD_RAM_GB = 16               # "low RAM" = this much or less
+IDLE_UNLOAD_DEFAULT_MIN = 10          # let go of idle models after this many minutes (Settings: Unload when idle)
+IDLE_CHOICES = (5, 10, 30, 0)         # what Settings offers, in minutes; 0 = keep loaded
+PREVIEW_FIRST_WAIT_S = 1.5            # take start: the final model starts loading once the preview is up (or after this)
 FINAL_START_TIMEOUT_S = 120.0         # subprocess final worker: import + model load + warm-up decode (first-ever Metal compile ~3 s)
 
 
@@ -183,9 +192,93 @@ def _home():
 
 
 def _rt():
-    # runtime dir (venv, models, spool). Pre-rename installs used 'live-whisper': keep using it if that is all that exists.
-    new, old = _home() / 'better-voice', _home() / 'live-whisper'
-    return old if (old.exists() and not new.exists()) else new
+    # runtime dir (venv, models, spool). Pre-rename installs used 'live-whisper': keep using it if that is all that exists
+    # (a better-voice/ holding only the shared engine's run/ dir does not count).
+    return _backends().runtime_dir(_home())
+
+
+def _root():
+    """The Hermes root (the default profile's home), shared by every profile of this user."""
+    try:
+        from hermes_constants import get_default_hermes_root
+        return Path(get_default_hermes_root()).resolve()
+    except Exception:
+        return _home()
+
+
+def _ert():
+    """Where the engines are installed (venvs + model weights): this profile's runtime dir if setup ran here, else the
+    one under the Hermes root. Engines are code and public model files, not profile data, so a second profile uses the
+    machine's install instead of needing its own ~2 GB copy. Profile data (spool, picks, timings) always stays in _rt()."""
+    rt = _rt()
+    bk = _backends()
+    if bk.has_engines(rt):
+        return rt
+    try:
+        root = bk.runtime_dir(_root())
+        if root != rt and bk.has_engines(root):
+            return root
+    except Exception:
+        pass
+    return rt
+
+
+def _run_dir():
+    """The shared engine's socket dir (0700), one per user for every profile: run/ in the Hermes root's runtime dir,
+    i.e. ~/.hermes/better-voice/run, or ~/.hermes/live-whisper/run on a pre-rename install. (Never a new
+    ~/.hermes/better-voice/ next to a live-whisper/ install: an older Better Voice would take that empty dir for its
+    runtime and lose its engines.)"""
+    bk = _backends()
+    return bk.runtime_dir(_root()) / bk.SHARED_RUN
+
+
+_SH = None
+
+
+def _shared():
+    """shared_engine.py (client side), loaded once per process."""
+    global _SH
+    with _LOCAL_LOCK:
+        if _SH is None:
+            spec = importlib.util.spec_from_file_location('_better_voice_shared_engine', PLUGIN_DIR / 'shared_engine.py')
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _SH = mod
+        return _SH
+
+
+def _shared_enabled():
+    """stt.better_voice.shared_engine (default true; false = every profile loads its own workers, as before 0.x)."""
+    if os.name != 'posix' or not hasattr(__import__('socket'), 'AF_UNIX'):
+        return False
+    return _cfg_bool(_bv_cfg(), 'shared_engine', True)
+
+
+def _open_proc(kind, cmd, cwd=None):
+    """A worker 'process' served by the shared engine (a Popen look-alike), or None to Popen it here."""
+    if not _shared_enabled():
+        return None
+    import sys
+    try:
+        return _shared().open_proc(kind, _run_dir(), cmd, cwd=cwd, python=sys.executable)
+    except Exception as ex:  # noqa: BLE001 - any trouble: this profile runs the worker itself (the pre-shared behaviour)
+        _warn_once('shared speech engine unavailable (%s); running the %s worker in this profile', type(ex).__name__, kind)
+        _log.debug('shared engine error: %r', ex)
+        return None
+
+
+def _shared_status():
+    """{'enabled', 'running', 'pid'} for health/Settings (never starts the daemon)."""
+    on = _shared_enabled()
+    st = {'enabled': on, 'running': False, 'pid': None}
+    if on:
+        try:
+            r = _shared().ping(_run_dir())
+            if r:
+                st.update(running=True, pid=r.get('pid'))
+        except Exception:
+            pass
+    return st
 
 
 def _preview_choice():
@@ -196,7 +289,7 @@ def _preview_choice():
     pre-registry default). Only installed engines are used; a configured one that is missing falls through."""
     try:
         bk = _backends()
-        rt = _rt()
+        rt, ert = _rt(), _ert()
         s = _bv_cfg()
         b = _cfg_str(s, 'preview_backend', 'preview_engine')
         m = _cfg_str(s, 'preview_model')
@@ -223,7 +316,7 @@ def _preview_choice():
                 _warn_once('live preview: %s is English-only and stt.language is %r; no preview (set preview_backend to force one)', name, lang)
                 continue
             model = model if model in e['models'] else (m if m in e['models'] else e['default_model'])
-            if bk.installed(rt, 'preview', name, model):
+            if bk.installed(ert, 'preview', name, model):
                 return (name, model)
             if name == b:
                 _warn_once('preview engine %s (%s) is not installed here; falling back', name, model)
@@ -314,7 +407,7 @@ def _final_chain(model=None, prompt=None, language=None):
     fallback. Priority: per-take model > stt.better_voice.final_backend/final_model > the profile setup wrote to
     $RT/backends.json > faster-whisper (exactly the pre-registry behaviour when there is no manifest)."""
     bk = _backends()
-    rt = _rt()
+    rt, ert = _rt(), _ert()
     s = _bv_cfg()
     b = _cfg_str(s, 'final_backend', 'final_engine')
     fm = _cfg_str(s, 'final_model')
@@ -353,7 +446,7 @@ def _final_chain(model=None, prompt=None, language=None):
             continue  # an auto-picked engine that cannot run the requested model: keep looking (faster-whisper can)
         else:
             m = prof.get('model') if (name == prof.get('backend') and prof.get('model') in e['models']) else e['default_model']
-        ok = _fw_available() if e.get('in_process') else bk.installed(rt, 'final', name, m)
+        ok = _fw_available() if e.get('in_process') else bk.installed(ert, 'final', name, m)
         if not ok:
             if name == b:
                 _warn_once('final engine %s (%s) is not installed here; falling back', name, m)
@@ -433,7 +526,7 @@ def engines_report():
     """What Settings shows: every registry engine/model with installed + supported flags, the saved pick, what a take
     would use right now, this machine's recommendation, config overrides, and what the last dictation used."""
     bk = _backends()
-    rt = _rt()
+    rt, ert = _rt(), _ert()
     mach = _machine()
     rec = bk.pick(mach)
     prof = bk.read_manifest(rt).get('profile') or {}
@@ -454,7 +547,7 @@ def engines_report():
         for name, e in reg.items():
             sup = bk.supported(e, mach)
             for model, m in e['models'].items():
-                inst = bk.installed(rt, kind, name, model) and (fw_ok if e.get('in_process') else True)
+                inst = bk.installed(ert, kind, name, model) and (fw_ok if e.get('in_process') else True)
                 opts.append({'id': f'{name}:{model}', 'engine': name, 'model': model, 'label': e['label'],
                              'installed': bool(inst), 'supported': bool(sup), 'size': m.get('size') or 0,
                              'languages': e.get('languages', 'all'),
@@ -473,6 +566,11 @@ def engines_report():
         out['stream'] = _stream_state(eff_f[0] if eff_f[0] not in ('none', 'unknown') else '')
     except Exception:
         out['stream'] = {'saved': 'auto', 'effective': False, 'auto': False, 'final_engine': '', 'overridden_by': []}
+    try:
+        out['idle'] = _idle_state()
+    except Exception:
+        out['idle'] = {'saved': IDLE_UNLOAD_DEFAULT_MIN, 'effective': IDLE_UNLOAD_DEFAULT_MIN, 'overridden_by': []}
+    out['shared'] = {'enabled': _shared_enabled()}
     out['last'] = dict(_LAST)
     return out
 
@@ -493,22 +591,24 @@ def _parse_pick(kind, v):
         raise ValueError(f'unknown_{kind}_model')
     if not bk.supported(e, _machine()):
         raise ValueError(f'{kind}_not_supported')
-    if not bk.installed(_rt(), kind, name, model) or (e.get('in_process') and not _fw_available()):
+    if not bk.installed(_ert(), kind, name, model) or (e.get('in_process') and not _fw_available()):
         raise ValueError(f'{kind}_not_installed')
     return (name, model)
 
 
-def set_engines(preview=None, final=None, stream=None):
-    """Save the preview and/or final pick (and/or transcribe while recording: auto|on|off) as the backends.json
-    profile (atomic write; other manifest keys kept)."""
+def set_engines(preview=None, final=None, stream=None, idle=None):
+    """Save the preview and/or final pick (and/or transcribe while recording: auto|on|off, and/or unload when idle:
+    minutes in IDLE_CHOICES, 0 = keep loaded) as the backends.json profile (atomic write; other manifest keys kept)."""
     picks = {}
+    if idle is not None:
+        idle = _parse_idle(idle)
     if preview is not None:
         picks['preview'] = _parse_pick('preview', preview)
     if final is not None:
         picks['final'] = _parse_pick('final', final)
     if stream is not None and stream not in STREAM_MODES:
         raise ValueError('bad_transcribe_while_recording')
-    if not picks and stream is None:
+    if not picks and stream is None and idle is None:
         raise ValueError('nothing_to_set')
     bk = _backends()
     rt = _rt()
@@ -526,6 +626,8 @@ def set_engines(preview=None, final=None, stream=None):
             prof[kind] = {'backend': name, 'model': model}
         if stream is not None:
             prof['transcribe_while_recording'] = stream  # only this: engines stay on auto if they were
+        if idle is not None:
+            prof['idle_unload_minutes'] = idle
         d['version'] = d.get('version') or 1
         d['profile'] = prof
         rt.mkdir(parents=True, exist_ok=True)
@@ -533,7 +635,8 @@ def set_engines(preview=None, final=None, stream=None):
         tmp.write_text(json.dumps(d, indent=2) + '\n')
         os.replace(tmp, rt / bk.MANIFEST)
     _log.info('engines picked in Settings: %s', ', '.join([f'{k}={n}:{m}' for k, (n, m) in picks.items()]
-                                                           + ([f'transcribe_while_recording={stream}'] if stream else [])))
+                                                           + ([f'transcribe_while_recording={stream}'] if stream else [])
+                                                           + ([f'idle_unload_minutes={idle}'] if idle is not None else [])))
     return engines_report()
 
 
@@ -592,34 +695,51 @@ def _streaming_enabled():
     return _stream_state()['effective']
 
 
-_RAM_GB = None
+def _parse_idle(v):
+    """Settings value for Unload when idle -> minutes in IDLE_CHOICES (0 = keep loaded), or raise."""
+    if isinstance(v, str) and v.strip().lower() in ('keep', 'never'):
+        return 0
+    try:
+        n = int(v) if not isinstance(v, bool) else None
+    except (TypeError, ValueError):
+        n = None
+    if n not in IDLE_CHOICES or (isinstance(v, float) and v != n):
+        raise ValueError('bad_idle_unload_minutes')
+    return n
 
 
-def _ram_gb():
-    global _RAM_GB
-    if _RAM_GB is None:
-        try:
-            _RAM_GB = _backends()._ram_bytes() / 2 ** 30
-        except Exception:
-            _RAM_GB = 0.0
-    return _RAM_GB
+def _idle_saved():
+    """The Settings choice (profile.idle_unload_minutes in backends.json); IDLE_UNLOAD_DEFAULT_MIN when unset."""
+    v = (_backends().read_manifest(_rt()).get('profile') or {}).get('idle_unload_minutes')
+    return v if (isinstance(v, int) and not isinstance(v, bool) and v in IDLE_CHOICES) else IDLE_UNLOAD_DEFAULT_MIN
 
 
-def _idle_unload_s():
-    """Seconds after which an idle subprocess final worker is stopped; 0 = never. stt.better_voice.idle_unload_minutes
-    (a number; 0 = never) wins; unset/auto = IDLE_UNLOAD_LOW_RAM_MIN on Macs with <= 16 GB, never on bigger ones
-    (or when the RAM size is unknown)."""
+def _idle_override():
+    """stt.better_voice.idle_unload_minutes from config (wins over Settings): minutes >= 0 (0 = never), or None."""
     v = _bv_cfg().get('idle_unload_minutes')
     if isinstance(v, str):
         try:
             v = float(v)
         except ValueError:
-            v = None
+            return None
     if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
-        return float(v) * 60
-    ram = _ram_gb()
-    import platform
-    return IDLE_UNLOAD_LOW_RAM_MIN * 60.0 if (platform.system() == 'Darwin' and 0 < ram <= IDLE_UNLOAD_RAM_GB) else 0.0
+        return v
+    return None
+
+
+def _idle_state():
+    """{'saved', 'effective', 'overridden_by'} in minutes (0 = keep loaded): what Settings shows."""
+    saved, over = _idle_saved(), _idle_override()
+    if over is not None:
+        return {'saved': saved, 'effective': over,
+                'overridden_by': [f'idle_unload_minutes={int(over) if float(over).is_integer() else over}']}
+    return {'saved': saved, 'effective': saved, 'overridden_by': []}
+
+
+def _idle_unload_s():
+    """Seconds after which this profile lets go of an idle model (preview and final); 0 = keep loaded.
+    stt.better_voice.idle_unload_minutes wins; else Settings > Engines > Unload when idle; else 10 minutes."""
+    return float(_idle_state()['effective']) * 60
 
 
 def _stt_section():
@@ -668,13 +788,14 @@ class Worker:
         self.final_text = ''
         self.wlock = threading.Lock()
         self.dead = False
+        self.last_used = time.monotonic()
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
 
     def command(self):
         bk = _backends()
-        rt = _rt()
+        rt = _ert()
         e = bk.PREVIEW[self.backend]
         py = bk.venv_python(rt, e['venv'])
         if self.backend == 'moonshine':
@@ -686,8 +807,9 @@ class Worker:
         return [str(py), '-I', str(script)] + args
 
     def start(self):
-        self.proc = subprocess.Popen(
-            self.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+        cmd = self.command()
+        self.proc = _open_proc('preview', cmd) or subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
             env=_clean_env())
         threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
         if not self.ready.wait(START_TIMEOUT_S):
@@ -782,6 +904,7 @@ class Pool:
             for w in self.workers:
                 if w.take is None and w.alive() and w.ready.is_set() and (w.backend, w.model) == (backend, model):
                     w.take = take
+                    w.last_used = time.monotonic()
                     return w
             if len(self.workers) < self.MAX:
                 spawn = Worker(backend, model)
@@ -798,6 +921,7 @@ class Pool:
 
     def release(self, w):
         w.take = None
+        w.last_used = time.monotonic()
 
     def drop(self, w):
         w.kill()
@@ -811,6 +935,18 @@ class Pool:
             idle = [w for w in self.workers if w.take is None]
         for w in idle[idle_keep:]:
             self.drop(w)
+
+    def idle_unload(self, idle_s):
+        """Let go of preview workers nobody has used for idle_s (with the shared engine: this profile's connections,
+        so the model is unloaded once no profile holds one)."""
+        now = time.monotonic()
+        with self.lock:
+            idle = [w for w in self.workers if w.take is None and now - w.last_used >= idle_s]
+        for w in idle:
+            self.drop(w)
+        if idle:
+            _log.info('live preview idle for %.0f min; let go of it (loads again when you next record)', idle_s / 60)
+        return len(idle)
 
     def shutdown(self):
         with self.lock:
@@ -1142,6 +1278,10 @@ def _clean_env():
     return env
 
 
+class _EngineGone(RuntimeError):
+    """The shared engine's connection ended mid-take (daemon or worker died)."""
+
+
 class SubprocessFinal(FinalBackend):
     """A final-pass engine in its own plugin-owned venv: one persistent worker process, JSON lines both ways.
 
@@ -1197,20 +1337,26 @@ class SubprocessFinal(FinalBackend):
         except Exception:
             pass
 
-    def _spawn(self, model):
-        """Start a worker for `model` and wait for its warm-up. Caller holds self.lock. Returns seconds taken."""
+    def command(self, model):
+        """(argv, cwd) of the worker for `model`."""
         bk = _backends()
-        rt = _rt()
-        self._kill_locked()
+        rt = _ert()
         py = bk.venv_python(rt, self.e['venv'])
         script = PLUGIN_DIR / self.e['worker']
         mdir = bk.model_dir(rt, 'final', self.name, model)
         if not (py.exists() and script.exists() and bk.model_installed(rt, 'final', self.name, model)):
             raise RuntimeError(f'{self.name} runtime missing')
+        return [str(py), '-I', str(script), str(mdir)], str(mdir)
+
+    def _spawn(self, model):
+        """Start a worker for `model` (or attach to the shared engine's) and wait for its warm-up. Caller holds
+        self.lock. Returns seconds taken."""
+        self._kill_locked()
+        cmd, cwd = self.command(model)
         t0 = time.monotonic()
         self.tail = []
-        proc = subprocess.Popen([str(py), '-I', str(script), str(mdir)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, bufsize=0, env=_clean_env(), cwd=str(mdir))
+        proc = _open_proc('final', cmd, cwd) or subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env=_clean_env(), cwd=cwd)
         q = queue.Queue()
         threading.Thread(target=self._reader, args=(proc, q), daemon=True, name=f'better-voice-{self.name}-out').start()
         threading.Thread(target=self._drain, args=(proc,), daemon=True, name=f'better-voice-{self.name}-err').start()
@@ -1228,7 +1374,7 @@ class SubprocessFinal(FinalBackend):
         self.proc, self.q, self.model = proc, q, model
         self.last_used = time.monotonic()
         dt = time.monotonic() - t0
-        _log.info('%s worker ready (%s) in %.2fs', self.name, model, dt)
+        _log.info('%s worker ready (%s) in %.2fs%s', self.name, model, dt, ' (shared engine)' if getattr(proc, 'shared', False) else '')
         try:
             self.t._learn(self.name, dt, 0.0, 0.0)  # learn the cold-start cost here: prewarm spawns are timed too
         except Exception:
@@ -1297,11 +1443,12 @@ class SubprocessFinal(FinalBackend):
         return tmp, tmp
 
     def idle_unload(self, idle_s):
-        """Stop the worker if it has been idle for idle_s seconds (low-RAM Macs). The next take's prewarm reloads it."""
+        """Let go of the worker if it has been idle for idle_s seconds (with the shared engine: close this profile's
+        connection; the model unloads once no profile holds one). The next take's prewarm loads it again."""
         with self.lock:
             if self.busy or self.prewarming or not self.alive() or time.monotonic() - self.last_used < idle_s:
                 return False
-            _log.info('%s worker idle for %.0f min; stopping it to free memory (reloads when you next record)',
+            _log.info('%s worker idle for %.0f min; letting go of it to free memory (loads again when you next record)',
                       self.name, (time.monotonic() - self.last_used) / 60)
             self._kill_locked()
             return True
@@ -1310,7 +1457,17 @@ class SubprocessFinal(FinalBackend):
         with self.lock:
             self.busy += 1
         try:
-            return self._run(take, path, model, cap, job or {})
+            t0 = time.monotonic()
+            try:
+                return self._run(take, path, model, cap, job or {})
+            except _EngineGone:
+                # the shared engine went away under this take (crashed / was killed): it is restarted transparently,
+                # and this take is retried once on it before the fallback chain is used
+                left = cap - (time.monotonic() - t0)
+                if left < 5:
+                    raise
+                _log.warning('%s: the shared engine went away during take %s; retrying it once', self.name, take.id)
+                return self._run(take, path, model, left, job or {})
         finally:
             with self.lock:
                 self.busy -= 1
@@ -1352,6 +1509,8 @@ class SubprocessFinal(FinalBackend):
                 t = msg.get('t')
                 if t == 'eof':
                     self.kill()
+                    if getattr(proc, 'shared', False):
+                        raise _EngineGone(f'{self.name}: the shared engine closed the connection')
                     raise RuntimeError(f'{self.name} worker exited: {self.tail[-1] if self.tail else "no output"}')
                 if msg.get('id') != rid:
                     continue
@@ -1444,8 +1603,18 @@ class Turbo:
         except Exception:
             pass
 
+    def touch(self):
+        """A take started: loaded subprocess final workers are in use again (their idle clock restarts now, before
+        the prewarm thread gets to them)."""
+        with self.lock:
+            bs = [b for b in self.backends.values() if isinstance(b, SubprocessFinal)]
+        now = time.monotonic()
+        for b in bs:
+            if b.alive():
+                b.last_used = now
+
     def idle_unload(self, busy=False):
-        """Sweeper tick: stop subprocess final workers idle longer than _idle_unload_s() (never while a take is
+        """Sweeper tick: let go of subprocess final workers idle longer than _idle_unload_s() (never while a take is
         recording or queued: that take's prewarm already counted on the worker)."""
         try:
             idle_s = _idle_unload_s()
@@ -2016,7 +2185,7 @@ class Engine:
                 continue
 
     # ---- takes ----
-    def create(self, take_id=None, client_id='', language=None, prompt=None):
+    def create(self, take_id=None, client_id='', language=None, prompt=None, preview=True):
         tid = take_id or f'stock-{uuid.uuid4().hex[:12]}'
         try:  # transcribe while recording for this take: Settings/config + the final engine it will use (outside the lock)
             ch = _final_chain(None, prompt, language)
@@ -2037,8 +2206,34 @@ class Engine:
                 t = Take(self, tid, client_id=client_id, language=language, prompt=prompt)
                 t.stream = stream
                 self.takes[tid] = t
-                self.turbo.prewarm()  # load a subprocess final engine while the user is still talking
+                self._warm_up(t if preview else None)
         return t
+
+    def _warm_up(self, take=None):
+        """Load on demand: a take just started (key down), so load its models while the user talks: the live preview
+        first (words appear sooner), then the final engine (once the preview is up, or after PREVIEW_FIRST_WAIT_S)."""
+        self.turbo.touch()
+        if take is None:
+            self.turbo.prewarm()
+            return
+        with take.lock:
+            go = take.live and take.worker is None and not take.attaching
+            if go:
+                take.attaching = True
+                take.next_attach = time.monotonic() + 0.5
+
+        def run():
+            done = threading.Event()
+            if go:
+                def attach():
+                    try:
+                        take._attach()
+                    finally:
+                        done.set()
+                threading.Thread(target=attach, daemon=True, name='better-voice-preview-load').start()
+                done.wait(PREVIEW_FIRST_WAIT_S)
+            self.turbo.prewarm()
+        threading.Thread(target=run, daemon=True, name='better-voice-load').start()
 
     def get(self, take_id):
         with self.lock:
@@ -2084,28 +2279,37 @@ class Engine:
         except Exception:
             preview = 'unknown'
         return {'ok': True, 'version': VERSION, 'worker': self.pool.status(),
-                'turbo': turbo, 'queue': self.turbo.q.qsize(), 'final': final, 'preview': preview}
+                'turbo': turbo, 'queue': self.turbo.q.qsize(), 'final': final, 'preview': preview,
+                'shared_engine': _shared_enabled()}
 
     # ---- housekeeping ----
     def _sweeper(self):
         while not self.stop.wait(5):
-            try:
-                now = time.monotonic()
-                with self.lock:
-                    ts = list(self.takes.values())
-                for t in ts:
-                    if t.state == 'recording':
-                        idle = now - t.last_io
-                        if idle > AUTO_END_S:
-                            t.end()
-                        elif idle > LIVE_IDLE_S and t.worker is not None:
-                            t.detach()
-                    elif t.state in ('done', 'error', 'cancelled') and now - t.created > RESULT_TTL_S:
-                        self.forget(t.id)
-                self.pool.reap(idle_keep=1)
-                self.turbo.idle_unload(busy=any(t.state in ('recording', 'queued', 'finalizing') for t in ts))
-            except Exception:
-                pass
+            self.sweep()
+
+    def sweep(self):
+        """One housekeeping tick (every 5 s): end abandoned takes, drop old results, let go of idle models."""
+        try:
+            now = time.monotonic()
+            with self.lock:
+                ts = list(self.takes.values())
+            for t in ts:
+                if t.state == 'recording':
+                    idle = now - t.last_io
+                    if idle > AUTO_END_S:
+                        t.end()
+                    elif idle > LIVE_IDLE_S and t.worker is not None:
+                        t.detach()
+                elif t.state in ('done', 'error', 'cancelled') and now - t.created > RESULT_TTL_S:
+                    self.forget(t.id)
+            self.pool.reap(idle_keep=1)
+            busy = any(t.state in ('recording', 'queued', 'finalizing') for t in ts)
+            self.turbo.idle_unload(busy=busy)
+            idle_s = _idle_unload_s()
+            if idle_s > 0 and not busy:
+                self.pool.idle_unload(idle_s)
+        except Exception:
+            pass
 
     def shutdown(self):
         self.pool.shutdown()

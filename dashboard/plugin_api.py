@@ -189,7 +189,7 @@ async def recover(request: Request, take_id: str = '', client_id: str = ''):
     if t is not None and t.state in ('queued', 'finalizing', 'done'):
         return t.info()
     try:
-        t = eng.create(take_id, client_id=client_id[:64])
+        t = eng.create(take_id, client_id=client_id[:64], preview=False)  # whole WAV: no live preview to load
     except RuntimeError as ex:
         if str(ex) == 'too_many_takes':
             return _bad('too_many_takes', 429)
@@ -215,8 +215,9 @@ async def engines():
 async def set_engines(request: Request):
     b = await _json(request)
     pv, fn, st = b.get('preview'), b.get('final'), b.get('transcribe_while_recording')
+    idle = b.get('idle_unload_minutes')  # Settings → Engines → Unload when idle: 5 | 10 | 30 | 0 (keep loaded)
     try:
-        return await asyncio.to_thread(_engine_mod().set_engines, pv, fn, st)
+        return await asyncio.to_thread(_engine_mod().set_engines, pv, fn, st, idle)
     except ValueError as ex:
         return _bad(str(ex)[:80])
 
