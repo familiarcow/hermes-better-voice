@@ -72,6 +72,16 @@ const BEEP_SOUNDS = {
   marimba: { label: 'Marimba', start: [{ type: 'sine', f0: 523, f1: 523, sweep: 0.01, vol: 0.09, atk: 0.002, dur: 0.16, sat: 0, at: 0 }, { type: 'sine', f0: 659, f1: 659, sweep: 0.01, vol: 0.09, atk: 0.002, dur: 0.2, sat: 0, at: 0.08 }], stop: [{ type: 'sine', f0: 659, f1: 659, sweep: 0.01, vol: 0.09, atk: 0.002, dur: 0.16, sat: 0, at: 0 }, { type: 'sine', f0: 523, f1: 523, sweep: 0.01, vol: 0.09, atk: 0.002, dur: 0.2, sat: 0, at: 0.08 }] },
 }
 const DELAY_CHOICES = [0, 1, 2, 3, 5, 10]
+// The live-preview engine (FastConformer) outputs all-lowercase words with no punctuation. Fix the two most visible
+// cases for display only: the first word is capitalised, and "i" / "i'm" / "i'll" / "i've" / "i'd" become "I…".
+// Display-only: the final engine's properly cased text is what lands in the composer.
+export function casePreviewWord(w, i) {
+  if (typeof w !== 'string' || !w) return w
+  if (/^i(?:['’](?:m|ll|ve|d|s))?$/.test(w)) return 'I' + w.slice(1)
+  if (i === 0 && /^[a-z]/.test(w)) return w.charAt(0).toUpperCase() + w.slice(1)
+  return w
+}
+
 const LAND_STEPS = 10 // landed-text highlight: colour steps over LAND_MS
 const LAND_MS = 800
 
@@ -1858,6 +1868,9 @@ export default {
       requestAnimationFrame(() => {
         try {
           if (disposed) return
+          // Only glow when the text joined existing text (an insertion or an added sentence). Into an empty composer
+          // it's obvious where the text went, so the highlight is just noise.
+          if (!String(before || '').trim()) return
           const box = composerBox(target)
           if (!box) return
           const span = insertedSpan(before, box.textContent || '', at)
@@ -2335,13 +2348,14 @@ export default {
         t.pvText = t.partial
       }
       const { words, keys, delays } = t.pv
-      return words.map((w, i) =>
-        jsx('span', {
+      return words.map((w, i) => {
+        const s = casePreviewWord(w, i)
+        return jsx('span', {
           className: 'lw-w',
           style: delays.get(keys[i]) ? { animationDelay: `${delays.get(keys[i])}ms` } : undefined,
-          children: i < words.length - 1 ? w + ' ' : w
+          children: i < words.length - 1 ? s + ' ' : s
         }, keys[i])
-      )
+      })
     }
     function VoiceBar() {
       const [, set] = useState(0)

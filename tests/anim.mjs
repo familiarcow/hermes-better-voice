@@ -14,7 +14,7 @@ src = src.replace(/^import \{[^}]*\} from 'react\/jsx-runtime'\n/m, 'const jsx=0
 src += '\nexport { sanitize as __sanitize }\n'
 const dir = mkdtempSync(join(tmpdir(), 'bv-anim-'))
 writeFileSync(join(dir, 'plugin.mjs'), src)
-const { previewWords, insertedSpan, __sanitize: sanitize } = await import(pathToFileURL(join(dir, 'plugin.mjs')).href)
+const { previewWords, insertedSpan, casePreviewWord, __sanitize: sanitize } = await import(pathToFileURL(join(dir, 'plugin.mjs')).href)
 
 let ok = true
 const eq = (name, got, want) => {
@@ -53,6 +53,15 @@ eq('whitespace only', insertedSpan('a', 'a  '), null)
 eq('animations default on', sanitize({}).animations, true)
 eq('animations off kept', sanitize({ animations: false }).animations, false)
 eq('animations junk -> default', sanitize({ animations: 'no' }).animations, true)
+
+// casePreviewWord: display-only casing for the lowercase live preview
+const cased = 'i think i\'m going to test it i\'ll see'.split(' ').map((w, i) => casePreviewWord(w, i)).join(' ')
+eq('preview casing: first word + I forms', cased, "I think I'm going to test it I'll see")
+eq('preview casing: later words untouched', casePreviewWord('hello', 3), 'hello')
+eq('preview casing: "it" is not "I"', casePreviewWord('it', 2), 'it')
+
+// glow only when the composer already had text
+eq('land skips an empty composer', /if \(!String\(before \|\| ''\)\.trim\(\)\) return/.test(readFileSync(join(root, 'desktop', 'plugin.js'), 'utf8')), true)
 
 console.log(ok ? 'ALL PASS' : 'SOME FAILED')
 process.exit(ok ? 0 : 1)
