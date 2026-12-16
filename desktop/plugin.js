@@ -211,16 +211,34 @@ export default {
     const style = document.createElement('style')
     style.dataset.plugin = ID
     style.textContent = `
-      html[data-lw="recording"] button[data-lw-mic]{
-        color:#ef4444 !important;
-        background-image:radial-gradient(circle at center,rgba(239,68,68,.28) 0,rgba(239,68,68,.28) calc(14% + var(--lw-level,0) * 70%),transparent calc(14% + var(--lw-level,0) * 70% + 1px)) !important;
-        overflow:hidden !important;
-        box-shadow:none !important;
-        transition:background-image 70ms linear;
-      }
-      .lw-ic{background-image:radial-gradient(circle at center,rgba(239,68,68,.55) 0,rgba(239,68,68,.55) calc(15% + var(--lw-level,0) * 70%),transparent calc(15% + var(--lw-level,0) * 70% + 1px));overflow:hidden}
+      html[data-lw="recording"] button[data-lw-mic]{color:#ef4444 !important;box-shadow:none !important}
+      /* Mic -> waveform morph. The mic glyph shrinks into its capsule while five bars split out of the same
+         spot and spread into a waveform; each bar pair follows its own frequency band of your voice
+         (centre = lows, inner = mids, outer = highs: sibilants flick the outer bars). Stop reverses it. */
+      button[data-lw-mic] svg{transform-origin:50% 33%;transition:scale .26s cubic-bezier(.2,.8,.2,1),opacity .18s ease}
+      html[data-lw="recording"] button[data-lw-mic] svg{scale:.25;opacity:0}
+      .lw-wave{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;gap:var(--lw-gap);pointer-events:none;--lw-bw:2px;--lw-gap:2px;--lw-bh:15px}
+      .lw-wave>i{display:block;flex:none;width:var(--lw-bw);height:calc(var(--lw-bh) * .55);border-radius:9999px;background:currentColor;
+        --lw-in:calc((2 - var(--k)) * (var(--lw-bw) + var(--lw-gap)));
+        translate:var(--lw-in) -3px;opacity:0;
+        transition:translate .3s cubic-bezier(.2,.8,.2,1),opacity .16s ease,height 80ms linear}
+      .lw-wave>i:nth-child(1){--k:0;--lw-v:var(--lw-b2,0)}
+      .lw-wave>i:nth-child(2){--k:1;--lw-v:var(--lw-b1,0)}
+      .lw-wave>i:nth-child(3){--k:2;--lw-v:var(--lw-b0,0)}
+      .lw-wave>i:nth-child(4){--k:3;--lw-v:var(--lw-b1,0)}
+      .lw-wave>i:nth-child(5){--k:4;--lw-v:var(--lw-b2,0)}
+      html[data-lw="recording"] button[data-lw-mic] .lw-wave>i,.lw-ic .lw-wave>i{translate:0 0;opacity:1;height:calc(var(--lw-bw) + (var(--lw-bh) - var(--lw-bw)) * var(--lw-v))}
+      /* the bar's own icon mounts already recording, so it plays the same morph once on mount */
+      .lw-ic{position:relative;color:#ef4444;background:rgba(239,68,68,.14)}
+      .lw-ic .lw-wave{--lw-bw:1.5px;--lw-gap:1.5px;--lw-bh:11px}
+      .lw-ic svg{animation:lw-mic-out .26s cubic-bezier(.2,.8,.2,1) forwards;transform-origin:50% 33%}
+      .lw-ic .lw-wave>i{animation:lw-bar-in .3s cubic-bezier(.2,.8,.2,1) backwards}
+      @keyframes lw-mic-out{from{scale:1;opacity:1}to{scale:.25;opacity:0}}
+      @keyframes lw-bar-in{from{translate:var(--lw-in) -2px;opacity:0}}
       @media (prefers-reduced-motion:reduce){
-        html[data-lw="recording"] button[data-lw-mic]{transition:none}
+        button[data-lw-mic] svg,.lw-wave>i{transition:none}
+        .lw-ic svg{animation:none;opacity:0}
+        .lw-ic .lw-wave>i{animation:none}
       }
       @keyframes lw-dots{0%{content:''}25%{content:'.'}50%{content:'..'}75%{content:'...'}}
       @keyframes lw-spin{to{transform:rotate(360deg)}}
@@ -242,13 +260,32 @@ export default {
 
     // tag the real mic button(s) so CSS never touches look-alike buttons (e.g. the scroll rail)
     let levelStale = false // set when tagging changed: the meter re-reads its element list on its next frame
+    // Five waveform bars live (hidden) inside each tagged mic button, so the mic -> waveform morph is a plain
+    // CSS transition when recording starts and reverses when it stops. Re-added if the app re-renders them away.
+    const waveEl = () => {
+      const s = document.createElement('span')
+      s.className = 'lw-wave'
+      s.setAttribute('aria-hidden', 'true')
+      for (let i = 0; i < 5; i++) s.appendChild(document.createElement('i'))
+      return s
+    }
+    const ensureWave = b => {
+      if (b.querySelector(':scope > .lw-wave')) return
+      if (getComputedStyle(b).position === 'static') {
+        b.style.position = 'relative'
+        b.dataset.lwPos = '1' // undone on dispose
+      }
+      b.appendChild(waveEl())
+    }
     const tagMics = () => {
       for (const b of document.querySelectorAll('button[aria-label]')) {
         const on = isMic(b)
         if (on !== b.hasAttribute('data-lw-mic')) {
           on ? b.setAttribute('data-lw-mic', '') : b.removeAttribute('data-lw-mic')
+          if (!on) b.querySelector(':scope > .lw-wave')?.remove()
           levelStale = true
         }
+        if (on) ensureWave(b)
       }
     }
     tagMics()
@@ -419,18 +456,42 @@ export default {
       levelEls = [...document.querySelectorAll(LEVEL_SEL)]
       levelAt = performance.now()
     }
+    const BAND_VARS = ['--lw-b0', '--lw-b1', '--lw-b2']
+    let bands = [0, 0, 0]
     const clearLevel = () => {
-      const all = new Set([...levelEls, ...document.querySelectorAll('[style*="--lw-level"]')])
-      for (const el of all) el.style.removeProperty('--lw-level')
+      const all = new Set([...levelEls, ...document.querySelectorAll('[style*="--lw-level"],[style*="--lw-b0"]')])
+      for (const el of all) {
+        el.style.removeProperty('--lw-level')
+        for (const k of BAND_VARS) el.style.removeProperty(k)
+      }
       levelEls = []
       level = 0
+      bands = [0, 0, 0]
     }
     root.style.removeProperty('--lw-level') // left on <html> by v0.6.x before a hot reload
 
+    // Waveform bands (Hz): centre bar = voice body, inner pair = vowels/formants, outer pair = consonants/sibilants.
+    const BAND_HZ = [[90, 500], [500, 1500], [1500, 4500]]
     const startMeter = () => {
       const buf = new Float32Array(512)
+      let freq = null
+      let ranges = null
       let last = 0
       let shown = ''
+      if (mic) {
+        try {
+          mic.an.smoothingTimeConstant = 0.5 // snappier spectrum so syllables read as movement
+        } catch {
+          /* ignore */
+        }
+        freq = new Uint8Array(mic.an.frequencyBinCount)
+        const binHz = mic.ac.sampleRate / mic.an.fftSize
+        ranges = BAND_HZ.map(([lo, hi]) => [
+          Math.max(1, Math.round(lo / binHz)),
+          Math.max(2, Math.min(freq.length, Math.round(hi / binHz)))
+        ])
+      }
+      document.querySelectorAll('button[data-lw-mic]').forEach(ensureWave)
       refreshLevelEls()
       const tick = now => {
         const m = mic
@@ -448,6 +509,24 @@ export default {
         const rms = Math.sqrt(sum / buf.length)
         const target = Math.min(1, Math.pow(rms * 9, 0.7))
         level = target > level ? target : level * 0.85 + target * 0.15
+        // Bar heights: loudness sets the overall height, the spectrum sets the shape. Each band is compared with
+        // the loudest band, so silence stays flat and "sss" lifts the outer bars while "ooo" lifts the centre.
+        if (freq && ranges) {
+          m.an.getByteFrequencyData(freq)
+          const e = ranges.map(([a, b]) => {
+            let s = 0
+            for (let i = a; i < b; i++) s += freq[i]
+            return s / Math.max(1, b - a) / 255
+          })
+          const peak = Math.max(0.05, ...e)
+          for (let k = 0; k < 3; k++) {
+            const shape = Math.pow(e[k] / peak, 1.4)
+            const t = Math.min(1, level * (0.35 + 0.65 * shape) * (k === 0 ? 1 : 1.15))
+            bands[k] = t > bands[k] ? bands[k] * 0.3 + t * 0.7 : bands[k] * 0.78 + t * 0.22
+          }
+        } else {
+          bands = [level, level * 0.8, level * 0.6]
+        }
         // new bar rows / re-tagged mics join within 250 ms; fresh elements get the current value at once
         let fresh = false
         if (levelStale || now - levelAt > 250) {
@@ -455,10 +534,15 @@ export default {
           refreshLevelEls()
           fresh = true
         }
-        const v = level.toFixed(2)
+        const bv = bands.map(b => b.toFixed(2))
+        const v = level.toFixed(2) + '|' + bv.join('|')
         if (v === shown && !fresh) return
         shown = v
-        for (const el of levelEls) if (el.isConnected) el.style.setProperty('--lw-level', v)
+        for (const el of levelEls) {
+          if (!el.isConnected) continue
+          el.style.setProperty('--lw-level', level.toFixed(2))
+          for (let k = 0; k < 3; k++) el.style.setProperty(BAND_VARS[k], bv[k])
+        }
       }
       cancelAnimationFrame(raf)
       raf = requestAnimationFrame(tick)
@@ -1608,6 +1692,13 @@ export default {
         ]
       })
     }
+    function WaveIcon() {
+      return jsx('span', {
+        className: 'lw-wave',
+        'aria-hidden': 'true',
+        children: [0, 1, 2, 3, 4].map(i => jsx('i', {}, i))
+      })
+    }
     function SpinIcon() {
       return jsx('svg', {
         viewBox: '0 0 24 24', width: 14, height: 14, fill: 'none', stroke: 'currentColor', strokeWidth: 2.5,
@@ -1659,8 +1750,8 @@ export default {
                 children: [
                   jsx('div', {
                     key: 'i',
-                    className: 'flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/15 text-primary' + (rec ? ' lw-ic' : ''),
-                    children: rec ? jsx(MicIcon, {}) : jsx(SpinIcon, {})
+                    className: 'flex size-5 shrink-0 items-center justify-center rounded-full' + (rec ? ' lw-ic' : ' bg-primary/15 text-primary'),
+                    children: rec ? [jsx(MicIcon, {}, 'mic'), jsx(WaveIcon, {}, 'wave')] : jsx(SpinIcon, {})
                   }),
                   rec ? jsx('span', { key: 't', className: 'mt-0.5 shrink-0 font-mono text-[0.6875rem]', children: fmt((Date.now() - t.t0) / 1000) }) : null,
                   jsx('span', {
@@ -2038,7 +2129,14 @@ export default {
       delete root.dataset.lw
       root.style.removeProperty('--lw-level')
       style.remove()
-      document.querySelectorAll('[data-lw-mic]').forEach(b => b.removeAttribute('data-lw-mic'))
+      document.querySelectorAll('[data-lw-mic]').forEach(b => {
+        b.removeAttribute('data-lw-mic')
+        b.querySelector(':scope > .lw-wave')?.remove()
+        if (b.dataset.lwPos) {
+          b.style.removeProperty('position')
+          delete b.dataset.lwPos
+        }
+      })
       subs.clear()
       restoring.clear()
       S.healthy = false
