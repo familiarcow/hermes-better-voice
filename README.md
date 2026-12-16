@@ -246,6 +246,7 @@ python tests/duck.py [--real]            # gateway routes: relative level, lease
 python3 tests/helper.py [--fake] [--launchagent] [--self-remove]   # the laptop helper (test copy on other ports)
 node tests/duck_client.mjs               # the desktop client's hold/renew/release sequence and mode choice
 node tests/autosetup.mjs                 # settings status states and when turning the setting on opens setup
+node tests/mic_worklet.mjs               # mic worklet: 2048-sample blocks, PCM conversion unchanged, ScriptProcessor fallback
 python tests/skill.py                    # the setup skill is registered and matches plugin.js
 python3 tests/no_raw_bridge.py           # plugin.js and the helper never touch Desktop's raw renderer bridge
 ```
