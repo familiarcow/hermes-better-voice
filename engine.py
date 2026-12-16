@@ -48,8 +48,8 @@ TURBO_SLOT_TIMEOUT_S = 180
 TURBO_CAP_MIN_S = 120
 TURBO_CAP_MULT = 3
 TURBO_CAP_PAD_S = 60
-EST_RATE_DEFAULT = 0.15               # first-guess decode seconds per audio second (replaced by measurement)
-EST_BASE_DEFAULT_S = 1.5              # first-guess fixed per-take overhead (Whisper's 30 s window padding)
+EST_RATE_DEFAULT = 0.03               # first-guess decode seconds per speech second (replaced by measurement)
+EST_BASE_DEFAULT_S = 4.0              # first-guess seconds per 30 s Whisper window (CPU, large-v3-turbo)
 EST_LOAD_DEFAULT_S = 3.0              # first-guess cold model load
 EST_HIST = 24                         # warm decodes kept for the timing fit
 EST_RECENT = 50                       # predicted-vs-actual rows kept in eta.json
@@ -400,8 +400,8 @@ class Turbo:
         self.ran = False
         self.stuck = []           # decode threads that blew their per-take cap and are still running
         # Progress estimate, learned on this machine: decode seconds per audio second, plus model load time.
-        self.rate = None          # EWMA of decode_s / audio_s (None until the first decode)
-        self.base = None          # EWMA of fixed per-take overhead (decode_s - rate * audio_s, floored)
+        self.rate = None          # extra seconds per speech second (fitted)
+        self.base = None          # seconds per 30 s Whisper window (fitted)
         self.load_s = None        # EWMA of a cold model load
         self.warm = set()         # final model names loaded in this process
         self.cur = None           # take currently decoding
@@ -437,24 +437,27 @@ class Turbo:
             pass
 
     def _fit(self):
-        """Least-squares line through recent decodes; falls back to a ratio when lengths are too similar."""
+        """Fit decode = per_window * windows + rate * seconds (least squares, no intercept).
+        self.base holds per-window cost, self.rate the small per-speech-second cost."""
         h = self.hist
         if not h:
             return
+        X = [(self.windows(a), a) for a, _ in h]
+        y = [s for _, s in h]
+        s11 = sum(w * w for w, _ in X); s12 = sum(w * a for w, a in X); s22 = sum(a * a for _, a in X)
+        b1 = sum(w * v for (w, _), v in zip(X, y)); b2 = sum(a * v for (_, a), v in zip(X, y))
+        det = s11 * s22 - s12 * s12
         n = len(h)
-        ma = sum(a for a, _ in h) / n
-        ms = sum(s for _, s in h) / n
-        var = sum((a - ma) ** 2 for a, _ in h)
-        if n >= 3 and var / n >= 4.0:  # lengths spread by ~2 s+: slope and intercept are both meaningful
-            rate = sum((a - ma) * (s - ms) for a, s in h) / var
-            base = ms - rate * ma
-            if rate > 0.005 and base >= 0:
-                self.rate, self.base = rate, min(base, 5.0)
+        spread = sum((a - s12 / s11) ** 2 for _, a in X) / n if s11 else 0
+        if n >= 3 and det > 1e-9 and spread >= 4.0:
+            per = (b1 * s22 - b2 * s12) / det
+            rate = (s11 * b2 - s12 * b1) / det
+            if per > 0.05 and 0 <= rate < 1:
+                self.base, self.rate = min(per, 60.0), rate
                 return
-        # too few / too similar takes for a line: keep the default per-second rate and treat the rest as fixed
-        # overhead (Whisper pads to 30 s windows, so on most machines the fixed part dominates)
+        # too few / too similar takes: keep the default per-second cost, the rest is per-window
         self.rate = EST_RATE_DEFAULT
-        self.base = min(5.0, max(0.05, ms - EST_RATE_DEFAULT * ma))
+        self.base = max(0.05, sum(v - EST_RATE_DEFAULT * a for (w, a), v in zip(X, y)) / sum(w for w, _ in X))
 
     # ---- progress estimate (cosmetic: drives the desktop row's loading bar) ----
     @staticmethod
@@ -475,14 +478,44 @@ class Turbo:
         except Exception:
             return take.model or 'large-v3-turbo'
 
+    @staticmethod
+    def windows(audio):
+        """Whisper decodes in 30 s windows; each costs about the same regardless of how much speech is in it."""
+        return max(1, -(-int(audio * 1000) // 30000))
+
+    def decode_est(self, audio, speech=None):
+        rate = self.rate if self.rate is not None else EST_RATE_DEFAULT
+        win = self.base if self.base is not None else EST_BASE_DEFAULT_S
+        a = audio if speech is None else speech
+        return win * self.windows(a) + rate * a
+
     def estimate(self, take):
         """Expected seconds for take's whole final pass (load if cold + decode)."""
-        rate = self.rate if self.rate is not None else EST_RATE_DEFAULT
-        base = self.base if self.base is not None else EST_BASE_DEFAULT_S
-        s = base + rate * self.audio_s(take)
+        s = self.decode_est(self.audio_s(take))
         if self._final_name(take) not in self.warm or not getattr(_local(), '_MODELS', None):
             s += self.load_s if self.load_s is not None else EST_LOAD_DEFAULT_S
         return s
+
+    def _progress(self, take):
+        """Mid-pass correction from faster-whisper: speech length after VAD, then each window's segments."""
+        st = {'win': 1, 'done': 0, 'last': None}
+
+        def cb(ev, v):
+            now = time.monotonic()
+            el = now - (take.fin_at or now)
+            if ev == 'speech_s':
+                st['win'] = self.windows(float(v or 0))
+                st['t0'] = now
+                take.est_s = el + self.decode_est(0, float(v or 0))
+                return
+            # segments of one window arrive together; a gap means another window finished
+            if st['last'] is None or now - st['last'] > 0.3:
+                st['done'] += 1
+                per = (now - st.get('t0', now - el)) / st['done']
+                left = max(0, st['win'] - st['done'])
+                take.est_s = el + (per * left if left else 0.15)
+            st['last'] = now
+        return cb
 
     def eta(self, take):
         """Seconds until take should be done: what's left of the running decode + everything queued ahead + its own."""
@@ -511,7 +544,7 @@ class Turbo:
             self.load_s = self._ewma(self.load_s, load_s)
         self.warm.add(final)
         if audio > 0.2:
-            self.hist = (self.hist + [(round(audio, 3), round(dec_s, 3))])[-EST_HIST:]
+            self.hist = (self.hist + [(round(audio, 3), round(dec_s, 3))])[-EST_HIST:]  # audio = speech after VAD
             self._fit()
 
     def _record(self, take, ok):
@@ -570,9 +603,16 @@ class Turbo:
         t0 = time.monotonic()
         local.load_model(_home(), cfg)  # cached after the first call; timed separately so loads don't skew the rate
         t1 = time.monotonic()
-        text = local.decode_local(path, owner_home=_home(), settings=cfg, max_seconds=600)
+        speech = {}
+        cb = self._progress(take)
+
+        def prog(ev, v):
+            if ev == 'speech_s':
+                speech['s'] = float(v or 0)
+            cb(ev, v)
+        text = local.decode_local(path, owner_home=_home(), settings=cfg, max_seconds=600, progress=prog)
         try:
-            self._learn(final, t1 - t0, time.monotonic() - t1, self.audio_s(take))
+            self._learn(final, t1 - t0, time.monotonic() - t1, speech.get('s', self.audio_s(take)))
         except Exception:
             pass
         return text

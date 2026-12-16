@@ -151,17 +151,26 @@ def pcm(path, max_seconds):
         return np.empty(0, dtype=np.float32)
     return np.concatenate(blocks).astype(np.float32) / 32768.0
 
-def decode_local(path, *, owner_home, settings, max_seconds=600):
+def decode_local(path, *, owner_home, settings, max_seconds=600, progress=None):
+    # progress(event, value): ('speech_s', seconds after VAD) once, then ('segment', end_s) per segment. Cosmetic.
+    def report(ev, v):
+        if progress is not None:
+            try:
+                progress(ev, v)
+            except Exception:
+                pass
     audio = pcm(path, max_seconds)
     if not audio.size:
         return ''
     model = load_model(owner_home, settings)
-    segments, _ = model.transcribe(audio, language=settings['language'], task='transcribe', temperature=0.0,
+    segments, info = model.transcribe(audio, language=settings['language'], task='transcribe', temperature=0.0,
         beam_size=5, condition_on_previous_text=False, initial_prompt=settings['initial_prompt'], vad_filter=settings['vad'],
         vad_parameters={'min_silence_duration_ms':settings['vad_min_silence_ms']},
         no_speech_threshold=settings['no_speech_prob_threshold'], log_prob_threshold=settings['logprob_threshold'])
+    report('speech_s', getattr(info, 'duration_after_vad', None) or getattr(info, 'duration', None) or 0)
     pieces, length = [], 0
     for segment in segments:
+        report('segment', segment.end)
         silence, prob = segment.no_speech_prob, segment.avg_logprob
         if any(isinstance(v, bool) or not isinstance(v, (float,int)) or not math.isfinite(v) for v in (silence,prob)) or not 0 <= silence <= 1:
             raise ValueError('invalid segment')
