@@ -2018,6 +2018,11 @@ class Engine:
     # ---- takes ----
     def create(self, take_id=None, client_id='', language=None, prompt=None):
         tid = take_id or f'stock-{uuid.uuid4().hex[:12]}'
+        try:  # transcribe while recording for this take: Settings/config + the final engine it will use (outside the lock)
+            ch = _final_chain(None, prompt, language)
+            stream = _stream_state(ch[0][0] if ch else '')['effective']
+        except Exception:
+            stream = False
         with self.lock:
             t = self.takes.get(tid)
             if t is None:
@@ -2030,11 +2035,7 @@ class Engine:
                     if len(self.takes) >= MAX_TAKES:
                         raise RuntimeError('too_many_takes')
                 t = Take(self, tid, client_id=client_id, language=language, prompt=prompt)
-                try:
-                    ch = _final_chain(getattr(t, 'model', None), t.prompt, t.language)  # this take's final engine
-                    t.stream = _stream_state(ch[0][0] if ch else '')['effective']
-                except Exception:
-                    t.stream = False
+                t.stream = stream
                 self.takes[tid] = t
                 self.turbo.prewarm()  # load a subprocess final engine while the user is still talking
         return t
