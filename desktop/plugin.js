@@ -496,6 +496,20 @@ const sleep = ms => new Promise(r => setTimeout(r, ms))
 const MIC_RE = /^(voice|stop|transcribing) dictation$/i
 const isMic = el => el instanceof HTMLButtonElement && MIC_RE.test((el.getAttribute('aria-label') || '').trim())
 const targetOf = el => el?.closest?.(COMPOSER)?.dataset?.composerTarget || 'main'
+// HUD mode (?win=hud) and the Portal composer fold the mic into a "Voice controls" menu; its dictation row
+// (role menuitemcheckbox, text Voice/Stop/Transcribing dictation) is the mic there (app/chat/composer/voice-menu.tsx).
+export const isDictationItemLike = (role, text) =>
+  (role === 'menuitemcheckbox' || role === 'menuitem') && MIC_RE.test(String(text || '').trim())
+export const isHudSearch = search => {
+  try {
+    return new URLSearchParams(search || '').get('win') === 'hud'
+  } catch {
+    return false
+  }
+}
+// The plugin's own settings key in ctx.storage (localStorage 'hermes.plugin.<id>.settings'): another window (the
+// HUD, or the main window) wrote it, so this window re-reads its settings.
+export const isSettingsStorageKey = key => typeof key === 'string' && /^hermes\.plugin\.[^.]+\.settings$/.test(key)
 const fmt = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`
 
 // ── shared store (one source of truth for the gestures, the queue, and every composer's bar) ──
@@ -551,12 +565,40 @@ export function duckStateFor(info, seen) {
   if (seen) return { text: 'Helper not responding', action: 'repair', attn: true, hint: DUCK_HINT('repair') }
   return { text: 'Needs a small helper on this computer', action: 'setup', attn: true, hint: DUCK_HINT('setup') }
 }
-// After the user flips "Lower other audio" ON: open the setup chat only when the helper is simply missing on a split
-// setup (never on the same computer, never when a helper is connected or merely needs update/repair).
-export const autoSetupWanted = (info, seen) => duckStateFor(info, seen).action === 'setup'
+// After the user flips "Lower other audio" ON: open the setup chat only when the helper is simply missing and Hermes
+// is known to run on another computer (never on the same computer or when that is unknown, never when a helper is
+// connected or merely needs update/repair).
+export const autoSetupWanted = (info, seen) => !!info && info.where === 'remote' && duckStateFor(info, seen).action === 'setup'
+// Where the gateway runs, from the active connection id and host.connections() rows: 'local' | 'remote' | 'unknown'.
+// Desktop's own spawned gateway is connection 'local'; a registered URL/SSH connection counts as local when its host
+// is loopback. Anything else (Tailscale, LAN, SSH, cloud) is another computer. No usable answer = 'unknown'.
+export function classifyGateway(id, rows) {
+  if (id === 'local') return 'local'
+  if (!Array.isArray(rows)) return 'unknown'
+  const row = rows.find(r => r && (id ? r.id === id : r.primary))
+  if (!row) return 'unknown'
+  if (row.kind === 'local') return 'local'
+  let h = ''
+  try {
+    h = row.url ? new URL(row.url).hostname : row.kind === 'ssh' ? String(row.host || '') : ''
+  } catch {
+    return 'unknown'
+  }
+  if (!h) return 'unknown'
+  return LOOPBACK_HOST.test(h) ? 'local' : 'remote'
+}
+// Which row sits under "Lower other audio": 'helper' (Set up/Update/Repair/Remove) only when Hermes is known to run
+// on another computer; 'restart' when it runs here but its audio routes are missing (an update not loaded yet);
+// otherwise nothing at all: same computer just works, and unknown hides the helper (ducking still uses one if present).
+export function duckRowKind(info) {
+  if (!info) return null
+  if (info.where === 'remote') return 'helper'
+  if (info.where === 'local' && info.mode !== 'helper' && !info.gateway) return 'restart'
+  return null
+}
 
 // deps: { helper(path, {method, body}) -> {status, json}, gateway(path, {method, body}) -> json,
-//         isLocalGateway() -> bool, enabled() -> bool, level() -> 0-50, startDelayMs() -> ms,
+//         isLocalGateway() -> true | false | null (unknown), enabled() -> bool, level() -> 0-50, startDelayMs() -> ms,
 //         setTimeout, clearTimeout, setInterval, clearInterval, now() }
 export function createDucker(deps) {
   let cache = null // { at, info }
@@ -583,21 +625,24 @@ export function createDucker(deps) {
       return null // an older gateway without the routes (not restarted yet) lands here
     }
   }
-  // { mode: 'helper'|'gateway'|'none', helper: status|null, local: bool, gateway: status|null }
+  // { mode: 'helper'|'gateway'|'none', helper: status|null, local: bool, where: 'local'|'remote'|'unknown',
+  //   gateway: status|null }
   const resolve = async (force = false) => {
     if (!force && cache && deps.now() - cache.at < 15_000) return cache.info
     const helper = await helperStatus()
-    let local = false
+    let where = 'unknown'
     try {
-      local = !!(await deps.isLocalGateway())
+      const r = await deps.isLocalGateway()
+      where = r === true ? 'local' : r === false ? 'remote' : 'unknown'
     } catch {
-      local = false
+      where = 'unknown'
     }
+    const local = where === 'local'
     const gateway = local ? await gatewayStatus() : null
     let mode = 'none'
     if (helper && helper.token_ok === true) mode = 'helper'
     else if (local && gateway && gateway.supported) mode = 'gateway'
-    const info = { mode, helper, local, gateway }
+    const info = { mode, helper, local, where, gateway }
     cache = { at: deps.now(), info }
     return info
   }
@@ -662,7 +707,8 @@ export const engineName = id => {
 const fmtSize = b => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b > 0 ? `${Math.round(b / 1e6)} MB` : '')
 // kind: 'preview' | 'final'. Returns the dropdown's choices (installed + supported only) and value, plus the notes
 // to show under it: config override, what is actually in use when that differs, and one missing engine to add.
-export function engineView(kind, report) {
+// where: 'local' (Hermes runs on this computer: plain wording) | 'remote' | 'unknown' (say which computer).
+export function engineView(kind, report, where) {
   const k = report && report.kinds && report.kinds[kind]
   if (!k) return null
   const opts = (k.options || []).filter(o => o.installed && o.supported)
@@ -681,7 +727,7 @@ export function engineView(kind, report) {
     add = {
       text:
         `${rec ? 'Recommended for this machine' : 'Not installed'}: ${engineName(m.id)}${size ? ` (${size} download)` : ''}. ` +
-        'Add it by running this on the computer Hermes runs on' +
+        (where === 'local' ? 'Add it by running this in Terminal' : 'Add it by running this on the computer Hermes runs on') +
         (missing.length > 1 ? ` (+${missing.length - 1} more: --list shows them):` : ':'),
       command: m.command
     }
@@ -693,6 +739,25 @@ export function engineView(kind, report) {
     inUse: k.effective && k.effective !== value ? `In use now: ${engineName(k.effective)}` : '',
     add
   }
+}
+// Settings → Engines → "Transcribe while recording" from report.stream ({saved: auto|on|off, effective, auto,
+// final_engine, overridden_by}). value = the saved choice; note = config override, or what Automatic does right now.
+export const STREAM_CHOICES = [
+  { id: 'auto', label: 'Automatic' },
+  { id: 'on', label: 'On' },
+  { id: 'off', label: 'Off' }
+]
+export function streamView(report) {
+  const s = report && report.stream
+  if (!s) return null
+  const value = STREAM_CHOICES.some(c => c.id === s.saved) ? s.saved : 'auto'
+  const over = (s.overridden_by || []).map(x => `stt.better_voice.${x}`)
+  let note = ''
+  if (over.length)
+    note = `Your Hermes config sets ${over.join(', ')}, which wins over this choice (it is ${s.effective ? 'on' : 'off'}). Remove that line to let this setting decide.`
+  else if (value === 'auto')
+    note = `Automatic: ${s.effective ? 'on' : 'off'} now` + (s.final_engine ? `, because the final engine is ${engineName(s.final_engine)}.` : '.')
+  return { value, note, effective: !!s.effective }
 }
 // "Last take" line from report.last ({preview, final, fallback, source, error}), or '' before any dictation.
 export function lastTakeText(last) {
@@ -721,6 +786,7 @@ export default {
     }
     const root = rootEl()
     let disposed = false
+    const IS_HUD = isHudSearch(typeof location === 'undefined' ? '' : location.search) // the HUD window (?win=hud)
 
     // persistent client id (survives app restarts) so results that finished while we were gone can be found again
     let CLIENT = ''
@@ -766,6 +832,7 @@ export default {
       html[data-lw="recording"] button[data-lw-mic]{color:#ef4444 !important;box-shadow:none !important}
       /* transcribing: the mic eases from recording red to the accent, then back to its normal colour when done */
       html[data-lw="busy"] button[data-lw-mic]{color:var(--ui-accent,var(--color-primary)) !important}
+      html[data-lw="recording"] [data-lw-dict]{color:#ef4444 !important}
       button[data-lw-mic]{transition:color var(--lw-base) var(--lw-standard),opacity var(--lw-fast) var(--lw-standard)}
       /* Mic -> waveform morph. The mic glyph shrinks into its capsule while five bars split out of the same
          spot and spread into a waveform; each bar pair follows its own frequency band of your voice
@@ -966,6 +1033,10 @@ export default {
         }
         if (on) ensureWave(b)
       }
+      for (const it of document.querySelectorAll('[role="menuitemcheckbox"]')) {
+        const on = isDictationItemLike(it.getAttribute('role'), it.textContent)
+        if (on !== it.hasAttribute('data-lw-dict')) on ? it.setAttribute('data-lw-dict', '') : it.removeAttribute('data-lw-dict')
+      }
     }
     tagMics()
     ctx.setInterval(tagMics, 400)
@@ -1052,18 +1123,20 @@ export default {
         clearTimeout(timer)
       }
     }
-    // Is the gateway on this computer? Desktop's own spawned gateway reports connection 'local'; a registered
-    // URL connection counts when its host is loopback. Anything else (Tailscale, LAN, SSH, cloud) is another machine.
+    // Where is the gateway: 'local' | 'remote' | 'unknown' (see classifyGateway). Never throws.
+    const gatewayWhere = async () => {
+      try {
+        const id = host.state?.connectionId?.get?.() ?? null
+        if (id === 'local') return 'local'
+        const rows = typeof host.connections === 'function' ? await host.connections() : null
+        return classifyGateway(id, rows)
+      } catch {
+        return 'unknown'
+      }
+    }
     const isLocalGateway = async () => {
-      const id = host.state?.connectionId?.get?.() ?? null
-      if (id === 'local') return true
-      if (typeof host.connections !== 'function') return false
-      const rows = await host.connections()
-      const row = (rows || []).find(r => (id ? r.id === id : r.primary))
-      if (!row) return false
-      if (row.kind === 'local') return true
-      const h = row.url ? new URL(row.url).hostname : row.kind === 'ssh' ? String(row.host || '') : ''
-      return LOOPBACK_HOST.test(h)
+      const w = await gatewayWhere()
+      return w === 'local' ? true : w === 'remote' ? false : null
     }
     const duck = createDucker({
       helper: helperFetch,
@@ -2322,7 +2395,7 @@ export default {
         healthFails = S.healthy ? 0 : healthFails + 1
         if (S.healthy && !orphansChecked) {
           orphansChecked = true
-          announceOrphans()
+          if (!IS_HUD) announceOrphans()
         }
       } catch (err) {
         S.serverOff = /404|not found/i.test(String((err && err.message) || err)) // route gone: Hermes switched the plugin off
@@ -2400,7 +2473,7 @@ export default {
         // Focus is on the chat/page, not a text field: the app would forward the keystroke into the composer as typed
         // text (and auto-repeat floods it with spaces). Take the key ourselves: focus the composer and start the hold.
         // Never steal it from real controls (buttons, links, inputs, other editors).
-        if (el.isContentEditable || el.closest('input, textarea, select, button, a[href], [role="button"], [role="textbox"], [contenteditable="true"], dialog, [role="dialog"]')) return
+        if (el.isContentEditable || el.closest('input, textarea, select, button, a[href], [role="button"], [role="textbox"], [contenteditable="true"], dialog, [role="dialog"], [role="menu"], [role="listbox"]')) return
         const box = document.querySelector(`${COMPOSER} [contenteditable="true"]`)
         if (!(box instanceof HTMLElement) || !box.closest(COMPOSER)) return
         if (e.repeat) {
@@ -2508,8 +2581,29 @@ export default {
       // quick tap while idle: stays recording (toggle mode); the next tap stops it
     }
 
+    // the folded voice menu's dictation row (HUD, Portal): Better Voice instead of the stock recorder. Only for a menu
+    // opened from a composer; anything else keeps its own behaviour. Radix runs pointer-up, Enter and Space on an
+    // item through click(), so catching click (capture, before React) covers all of them.
+    const dictItem = e => {
+      const it = e.target instanceof Element ? e.target.closest('[role="menuitemcheckbox"], [role="menuitem"]') : null
+      if (!it || !isDictationItemLike(it.getAttribute('role'), it.textContent)) return null
+      if (it.getAttribute('aria-disabled') === 'true' || it.hasAttribute('data-disabled')) return null
+      const id = it.closest('[role="menu"]')?.getAttribute('aria-labelledby')
+      const trig = id ? document.getElementById(id) : null
+      return trig && trig.closest(COMPOSER) ? { it, trig } : null
+    }
     const onClick = e => {
       if (!S.healthy) return
+      const di = dictItem(e)
+      if (di) {
+        eat(e)
+        if (S.recording) stopTake('release')
+        else {
+          ensureMic().catch(() => {})
+          startTake(targetOf(di.trig), false)
+        }
+        return
+      }
       const btn = micBtn(e)
       if (!btn) return
       e.preventDefault()
@@ -2818,7 +2912,7 @@ export default {
               key: 'off',
               role: 'status',
               className: 'lw-row mr-10 mb-2 flex items-start gap-2 rounded-xl border border-border/55 bg-muted/55 px-3 py-2 text-xs text-muted-foreground',
-              children: 'Better Voice is turned off on the Hermes server (an update can do this). Run: hermes plugins enable better-voice'
+              children: 'Better Voice is turned off in Hermes (an update can do this). Run: hermes plugins enable better-voice'
             })
           : null
       return jsx('div', { ref, 'data-lw-bar': '', style: { display: 'contents' }, children: [offRow, bar, ...sendRows] })
@@ -2827,14 +2921,31 @@ export default {
 
     // ── settings page: Settings → Plugins → Better Voice ──
     const update = patch => {
-      const prev = P()
-      const next = sanitize({ ...prev, ...patch })
-      prefs.set(next)
+      const next = sanitize({ ...P(), ...patch })
       try {
         ctx.storage.set('settings', next)
       } catch {
         /* storage unavailable: applies until restart */
       }
+      applyPrefs(next)
+    }
+    // Settings changed in another window (the page lives in the main window; the HUD runs its own copy of this
+    // plugin): the browser's storage event carries it here, so the HUD follows without a reload.
+    ctx.addEventListener(window, 'storage', e => {
+      if (!isSettingsStorageKey(e.key) || !e.newValue) return
+      let saved = null
+      try {
+        saved = ctx.storage.get('settings', null)
+      } catch {
+        return
+      }
+      if (!saved || typeof saved !== 'object') return
+      const next = sanitize(saved)
+      if (JSON.stringify(next) !== JSON.stringify(P())) applyPrefs(next)
+    })
+    function applyPrefs(next) {
+      const prev = P()
+      prefs.set(next)
       applyHideVoice()
       applyAnim()
       // a not-yet-started hold of the old trigger is dropped; a started one still ends on its own key/button
@@ -3036,10 +3147,10 @@ export default {
       // if the chat can't open, the row below still shows the accent Set up button and the hint
     }
     const DUCK_BUTTON = { setup: 'Set up', update: 'Update', repair: 'Repair', remove: 'Remove' }
-    function DuckStatus() {
+    // The row under "Lower other audio": nothing on the same computer (it just works) or when that is unknown; the
+    // helper row only when Hermes runs on another computer; a restart note when this computer's routes are missing.
+    function DuckAudioRow() {
       const [info, setInfo] = useState(null)
-      const [note, setNote] = useState('')
-      const [copied, setCopied] = useState(false)
       useEffect(() => {
         let alive = true
         const poll = async () => {
@@ -3055,7 +3166,25 @@ export default {
           clearInterval(id)
         }
       }, [])
-      if (!info) return jsx('span', { className: 'text-xs text-muted-foreground', children: 'Checking…' })
+      const kind = duckRowKind(info)
+      if (kind === 'restart')
+        return jsx(ListRow, {
+          title: 'Not active yet',
+          description: 'Restart Hermes to finish updating Better Voice, then reopen this page.'
+        })
+      if (kind !== 'helper') return null
+      return jsx(ListRow, {
+        title: 'Audio control on this computer',
+        description:
+          'Hermes runs on another computer, so this one needs a small helper to change its volume. Turning the ' +
+          'setting on opens the setup chat if it is missing; Set up opens it again. You approve the one command; ' +
+          'Copy command lets you paste it into Terminal instead.',
+        action: jsx(DuckStatus, { info })
+      })
+    }
+    function DuckStatus({ info }) {
+      const [note, setNote] = useState('')
+      const [copied, setCopied] = useState(false)
       const st = duckState(info)
       const act = st.action
       return jsxs('div', {
@@ -3159,9 +3288,10 @@ export default {
     }
     // Settings → Engines: which installed engine does the live preview and which the final text (gateway /engines).
     const ENGINE_ERRORS = {
-      preview_not_installed: 'That preview engine is not installed on the Hermes computer.',
-      final_not_installed: 'That final engine is not installed on the Hermes computer.',
-      manifest_unreadable: "Couldn't read backends.json on the Hermes computer; run setup_runtime.py --check there."
+      preview_not_installed: 'That preview engine is not installed.',
+      final_not_installed: 'That final engine is not installed.',
+      manifest_unreadable: "Couldn't read Better Voice's backends.json; run setup_runtime.py --check.",
+      bad_transcribe_while_recording: "Couldn't save that choice."
     }
     function EngineCommand({ command }) {
       const [copied, setCopied] = useState(false)
@@ -3185,8 +3315,8 @@ export default {
         ]
       })
     }
-    function EnginePick({ kind, title, description, report, busy, onPick }) {
-      const v = engineView(kind, report)
+    function EnginePick({ kind, title, description, report, busy, onPick, where }) {
+      const v = engineView(kind, report, where)
       if (!v) return null
       const notes = [v.override, v.inUse].filter(Boolean)
       return jsxs('div', {
@@ -3225,8 +3355,10 @@ export default {
       const [report, setReport] = useState(null)
       const [err, setErr] = useState('')
       const [busy, setBusy] = useState(false)
+      const [where, setWhere] = useState('unknown')
       useEffect(() => {
         let alive = true
+        gatewayWhere().then(w => alive && setWhere(w))
         const load = async () => {
           try {
             const r = await api('/engines')
@@ -3235,7 +3367,7 @@ export default {
               setErr('')
             }
           } catch {
-            if (alive) setErr("Couldn't reach Better Voice on the Hermes gateway.")
+            if (alive) setErr("Couldn't reach Better Voice in Hermes.")
           }
         }
         load()
@@ -3252,7 +3384,7 @@ export default {
           setReport(await api('/engines', { method: 'POST', body: { [kind]: id } }))
         } catch (e) {
           const code = Object.keys(ENGINE_ERRORS).find(c => String(e?.message || e).includes(c))
-          setErr(code ? ENGINE_ERRORS[code] : "Couldn't save the engine choice.")
+          setErr(code ? ENGINE_ERRORS[code] : "Couldn't save that choice.")
         } finally {
           setBusy(false)
         }
@@ -3260,6 +3392,7 @@ export default {
       if (!report)
         return jsx('div', { className: 'py-2 text-xs text-muted-foreground', children: err || 'Checking engines…' })
       const last = lastTakeText(report.last)
+      const sv = streamView(report)
       return jsxs('div', {
         children: [
           jsx(EnginePick, {
@@ -3269,7 +3402,8 @@ export default {
             description: 'Streams words into the dictation row while you speak. Fast and approximate; the final text replaces it.',
             report,
             busy,
-            onPick
+            onPick,
+            where
           }),
           jsx(EnginePick, {
             key: 'f',
@@ -3278,12 +3412,39 @@ export default {
             description: 'Makes the text that lands in the composer when you stop. Applies from the next take; no restart.',
             report,
             busy,
-            onPick
+            onPick,
+            where
           }),
+          sv
+            ? jsxs('div', {
+                key: 'stream',
+                children: [
+                  jsx(ListRow, {
+                    key: 'row',
+                    title: 'Transcribe while recording',
+                    description:
+                      'The final engine works through what you have said at each pause while you are still talking, so less ' +
+                      'is left when you let go. Live corrections (earlier words fixing themselves as you talk) only happen ' +
+                      'with this on. Automatic turns it on with Whisper on the Apple GPU and off with faster-whisper, where it ' +
+                      'cost some accuracy. Applies from the next take.',
+                    action: jsx(SegmentedControl, {
+                      value: sv.value,
+                      options: STREAM_CHOICES,
+                      onChange: v => {
+                        if (!busy && v !== sv.value) onPick('transcribe_while_recording', v)
+                      }
+                    })
+                  }),
+                  sv.note
+                    ? jsx('div', { key: 'note', className: '-mt-1 mb-2 text-xs text-muted-foreground', children: sv.note })
+                    : null
+                ]
+              })
+            : null,
           jsx(ListRow, {
             key: 'last',
             title: 'Last take',
-            description: last || 'No dictation since the Hermes gateway started.'
+            description: last || 'No dictation since Hermes started.'
           }),
           err ? jsx('div', { key: 'e', role: 'alert', className: 'text-xs text-muted-foreground', children: err }) : null
         ]
@@ -3355,15 +3516,7 @@ export default {
                     description: `A share of your current volume: at ${p.duckLevelPct}%, 60 becomes ${Math.round((60 * p.duckLevelPct) / 100)}. 0% = silent. It never turns anything up.`,
                     action: jsx(DuckLevel, {})
                   }),
-                  jsx(ListRow, {
-                    key: 'duckStatus',
-                    title: 'Audio control on this computer',
-                    description:
-                      'When Hermes runs on another computer, this one needs a small helper to change its volume. Turning the ' +
-                      'setting on opens the setup chat if it is missing; Set up opens it again. You approve the one command; ' +
-                      'Copy command lets you paste it into Terminal instead.',
-                    action: jsx(DuckStatus, {})
-                  })
+                  jsx(DuckAudioRow, { key: 'duckStatus' })
                 ])
           ]
 

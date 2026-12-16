@@ -73,7 +73,7 @@ SEG_MIN_S = 6.0                       # ...once the stretch is at least this lon
 SEG_MAX_S = 24.0                      # no pause by now: force a cut at the quietest 200 ms after SEG_FORCE_FROM_S
 SEG_FORCE_FROM_S = 14.0
 SEG_MIN_VOICED_S = 1.0                # a stretch needs this much voiced audio to be worth a decode of its own
-STREAM_DEFAULT = False                # default of transcribe_while_recording (see RESULT/README for the measurements)
+STREAM_DEFAULT = False                # config default of transcribe_while_recording when set to a non-boolean (Settings: auto)
 
 
 class Segmenter:
@@ -469,6 +469,10 @@ def engines_report():
             'effective': f'{e[0]}:{e[1]}' if e[1] else e[0],
             'overridden_by': over[kind],
         }
+    try:
+        out['stream'] = _stream_state(eff_f[0] if eff_f[0] not in ('none', 'unknown') else '')
+    except Exception:
+        out['stream'] = {'saved': 'auto', 'effective': False, 'auto': False, 'final_engine': '', 'overridden_by': []}
     out['last'] = dict(_LAST)
     return out
 
@@ -494,14 +498,17 @@ def _parse_pick(kind, v):
     return (name, model)
 
 
-def set_engines(preview=None, final=None):
-    """Save the preview and/or final pick as the backends.json profile (atomic write; other manifest keys kept)."""
+def set_engines(preview=None, final=None, stream=None):
+    """Save the preview and/or final pick (and/or transcribe while recording: auto|on|off) as the backends.json
+    profile (atomic write; other manifest keys kept)."""
     picks = {}
     if preview is not None:
         picks['preview'] = _parse_pick('preview', preview)
     if final is not None:
         picks['final'] = _parse_pick('final', final)
-    if not picks:
+    if stream is not None and stream not in STREAM_MODES:
+        raise ValueError('bad_transcribe_while_recording')
+    if not picks and stream is None:
         raise ValueError('nothing_to_set')
     bk = _backends()
     rt = _rt()
@@ -510,20 +517,23 @@ def set_engines(preview=None, final=None):
         if (rt / bk.MANIFEST).exists() and not d:
             raise ValueError('manifest_unreadable')  # never clobber a file we could not parse
         prof = d.get('profile') if isinstance(d.get('profile'), dict) else {}
-        if 'preview' not in prof and 'preview' not in picks:
+        if picks and 'preview' not in prof and 'preview' not in picks:
             picks['preview'] = _preview_choice()  # first save: pin what is in use now for the side not being set
-        if 'final' not in prof and 'final' not in picks:
+        if picks and 'final' not in prof and 'final' not in picks:
             c = _final_chain()
             picks['final'] = c[0] if c else ('faster-whisper', 'large-v3-turbo')
         for kind, (name, model) in picks.items():
             prof[kind] = {'backend': name, 'model': model}
+        if stream is not None:
+            prof['transcribe_while_recording'] = stream  # only this: engines stay on auto if they were
         d['version'] = d.get('version') or 1
         d['profile'] = prof
         rt.mkdir(parents=True, exist_ok=True)
         tmp = rt / f'{bk.MANIFEST}.{os.getpid()}.{threading.get_ident()}.tmp'
         tmp.write_text(json.dumps(d, indent=2) + '\n')
         os.replace(tmp, rt / bk.MANIFEST)
-    _log.info('engines picked in Settings: %s', ', '.join(f'{k}={n}:{m}' for k, (n, m) in picks.items()))
+    _log.info('engines picked in Settings: %s', ', '.join([f'{k}={n}:{m}' for k, (n, m) in picks.items()]
+                                                           + ([f'transcribe_while_recording={stream}'] if stream else [])))
     return engines_report()
 
 
@@ -536,9 +546,50 @@ def _cfg_bool(s, key, default):
     return default
 
 
+STREAM_MODES = ('auto', 'on', 'off')
+STREAM_AUTO_ENGINES = ('mlx-whisper',)  # Automatic = on with these final engines (accuracy held there; faster-whisper lost some)
+
+
+def _stream_saved():
+    """The Settings choice for transcribe while recording: profile.transcribe_while_recording in backends.json."""
+    v = (_backends().read_manifest(_rt()).get('profile') or {}).get('transcribe_while_recording')
+    return v if v in STREAM_MODES else 'auto'
+
+
+def _stream_override():
+    """stt.better_voice.transcribe_while_recording from config (wins over Settings): True/False, or None when unset."""
+    s = _bv_cfg()
+    if 'transcribe_while_recording' not in s:
+        return None
+    v = _cfg_bool(s, 'transcribe_while_recording', None)
+    return v if isinstance(v, bool) else None
+
+
+def _stream_state(final_engine=None):
+    """{'saved', 'effective', 'auto', 'overridden_by'}: what Settings shows and what the next take does.
+    final_engine = the engine the take will use (None = look it up now)."""
+    saved = _stream_saved()
+    if final_engine is None:
+        try:
+            chain = _final_chain()
+            final_engine = chain[0][0] if chain else ''
+        except Exception:
+            final_engine = ''
+    auto = final_engine in STREAM_AUTO_ENGINES
+    over = _stream_override()
+    if over is not None:
+        eff, by = over, [f"transcribe_while_recording={'true' if over else 'false'}"]
+    else:
+        eff, by = (auto if saved == 'auto' else saved == 'on'), []
+    return {'saved': saved, 'effective': bool(eff), 'auto': bool(auto), 'final_engine': final_engine or '',
+            'overridden_by': by}
+
+
 def _streaming_enabled():
-    """stt.better_voice.transcribe_while_recording (default STREAM_DEFAULT)."""
-    return _cfg_bool(_bv_cfg(), 'transcribe_while_recording', STREAM_DEFAULT)
+    """Transcribe while recording for a new take. Read per take (no restart): config
+    stt.better_voice.transcribe_while_recording wins; else the Settings choice (profile in backends.json):
+    on / off / auto (default) = on when the final engine is mlx-whisper."""
+    return _stream_state()['effective']
 
 
 _RAM_GB = None
@@ -1967,6 +2018,11 @@ class Engine:
     # ---- takes ----
     def create(self, take_id=None, client_id='', language=None, prompt=None):
         tid = take_id or f'stock-{uuid.uuid4().hex[:12]}'
+        try:  # transcribe while recording for this take: Settings/config + the final engine it will use (outside the lock)
+            ch = _final_chain(None, prompt, language)
+            stream = _stream_state(ch[0][0] if ch else '')['effective']
+        except Exception:
+            stream = False
         with self.lock:
             t = self.takes.get(tid)
             if t is None:
@@ -1979,10 +2035,7 @@ class Engine:
                     if len(self.takes) >= MAX_TAKES:
                         raise RuntimeError('too_many_takes')
                 t = Take(self, tid, client_id=client_id, language=language, prompt=prompt)
-                try:
-                    t.stream = _streaming_enabled()
-                except Exception:
-                    t.stream = False
+                t.stream = stream
                 self.takes[tid] = t
                 self.turbo.prewarm()  # load a subprocess final engine while the user is still talking
         return t
