@@ -240,10 +240,6 @@ export default {
         .lw-ic svg{animation:none;opacity:0}
         .lw-ic .lw-wave>i{animation:none}
       }
-      @keyframes lw-dots{0%{content:''}25%{content:'.'}50%{content:'..'}75%{content:'...'}}
-      @keyframes lw-spin{to{transform:rotate(360deg)}}
-      .lw-dots::after{content:'';animation:lw-dots 1.2s steps(1,end) infinite;display:inline-block;width:1.2em;text-align:left}
-      .lw-spin{animation:lw-spin .9s linear infinite}
       html[data-lw-hide-voice] span:has(> button[aria-label="${START_VOICE_LABEL}"]){display:none !important}
       html[data-lw-hide-voice] button[aria-label="${START_VOICE_LABEL}"]{display:none !important}
       .lw-rows{container-type:inline-size}
@@ -257,7 +253,6 @@ export default {
       /* one accent everywhere: the app theme's accent (--ui-accent, what tabs/selections use); recording stays red */
       .lw-acc{color:var(--ui-accent,var(--color-primary))}
       .lw-acc-bg{background:var(--ui-accent,var(--color-primary))}
-      .lw-acc-soft{color:var(--ui-accent,var(--color-primary));background:color-mix(in srgb,var(--ui-accent,var(--color-primary)) 15%,transparent)}
       .lw-tag{border-radius:9999px;padding:0 .4rem;font-size:.625rem;line-height:1rem;font-weight:600;background:color-mix(in srgb,currentColor 14%,transparent)}
     `
     document.head.appendChild(style)
@@ -1776,13 +1771,6 @@ export default {
         children: [0, 1, 2, 3, 4].map(i => jsx('i', {}, i))
       })
     }
-    function SpinIcon() {
-      return jsx('svg', {
-        viewBox: '0 0 24 24', width: 14, height: 14, fill: 'none', stroke: 'currentColor', strokeWidth: 2.5,
-        strokeLinecap: 'round', className: 'lw-spin', 'aria-hidden': 'true',
-        children: jsx('path', { d: 'M12 3a9 9 0 1 0 9 9' })
-      })
-    }
     function XIcon() {
       return jsx('svg', {
         viewBox: '0 0 24 24', width: 12, height: 12, fill: 'none', stroke: 'currentColor', strokeWidth: 2.5,
@@ -1834,11 +1822,14 @@ export default {
                         'data-lw-prog': t.id,
                         style: { transform: `scaleX(${t.prog || 0})` }
                       }),
-                  jsx('div', {
-                    key: 'i',
-                    className: 'flex size-5 shrink-0 items-center justify-center rounded-full' + (rec ? ' lw-ic' : ' lw-acc-soft'),
-                    children: rec ? [jsx(MicIcon, {}, 'mic'), jsx(WaveIcon, {}, 'wave')] : jsx(SpinIcon, {})
-                  }),
+                  // transcribing: no icon; the bottom progress bar says it all and the text gets the room
+                  rec
+                    ? jsx('div', {
+                        key: 'i',
+                        className: 'lw-ic flex size-5 shrink-0 items-center justify-center rounded-full',
+                        children: [jsx(MicIcon, {}, 'mic'), jsx(WaveIcon, {}, 'wave')]
+                      })
+                    : null,
                   rec ? jsx('span', { key: 't', className: 'mt-0.5 shrink-0 font-mono text-[0.6875rem]', children: fmt((Date.now() - t.t0) / 1000) }) : null,
                   jsx('span', {
                     key: 'x',
