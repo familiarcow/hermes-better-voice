@@ -25,6 +25,7 @@ TMP = Path(tempfile.mkdtemp(prefix='bv-eta-'))
 m.Turbo._eta_path = staticmethod(lambda: TMP / 'eta.json')
 m.Engine._reload_spool = lambda self: None
 m.Engine.spool_dir = lambda self: TMP
+m._saved = lambda key: None  # this test steers engines with config keys: treat the live Settings picks as unsaved
 ok = True
 
 

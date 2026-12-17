@@ -104,7 +104,11 @@ check('preview auto + de: none', m._preview_choice() == ('none', None), str(m._p
 STT.update(language='en')
 check('preview auto + en: the profile engine', m._preview_choice() == ('sherpa-fastconformer', '80ms'))
 STT.clear(); STT.update(language='de', better_voice={'preview_backend': 'moonshine'})
-check('preview explicit moonshine + de: honoured', m._preview_choice()[0] == 'moonshine')
+check('preview: the saved Settings pick beats config preview_backend (still skipped for de: English-only)',
+      m._preview_choice() == ('none', None), str(m._preview_choice()))
+(TMP / 'backends.json').write_text(json.dumps({'language': 'de'}))
+check('preview explicit moonshine (config, nothing saved) + de: honoured', m._preview_choice()[0] == 'moonshine')
+(TMP / 'backends.json').write_text(json.dumps({'language': 'de', 'profile': {'preview': {'backend': 'sherpa-fastconformer', 'model': '80ms'}}}))
 bk.installed = real_installed
 print('ALL PASS' if ok else 'SOME FAILED')
 sys.exit(0 if ok else 1)

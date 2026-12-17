@@ -26,6 +26,7 @@ if sys.argv[1:2] == ['--final']:
     del sys.argv[1:3]
 spec = importlib.util.spec_from_file_location('_better_voice_engine', P / 'engine.py')
 m = importlib.util.module_from_spec(spec); sys.modules['_better_voice_engine'] = m; spec.loader.exec_module(m)
+m._saved = lambda key: None  # config keys steer this test: treat the live Settings choices as unsaved
 TMP = Path(tempfile.mkdtemp(prefix='bv-stream-'))
 m.Turbo._eta_path = staticmethod(lambda: TMP / 'eta.json')
 m.Engine._reload_spool = lambda self: None

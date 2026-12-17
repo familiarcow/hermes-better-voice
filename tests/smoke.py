@@ -1,8 +1,8 @@
 """Smoke test, in-process, against the real engine + routes.
 
 Usage: hermes-venv-python -I smoke.py [--final ENGINE] [--preview ENGINE] <16k mono wav>
---final / --preview override stt.better_voice.final_backend / preview_backend for this run only (default: whatever
-config + backends.json resolve to). Run it once per engine pair you ship, e.g. the auto pair, --final faster-whisper,
+--final / --preview set stt.better_voice.final_backend / preview_backend for this run only, ignoring the Settings picks
+(default: whatever Settings + config resolve to). Run it once per engine pair you ship, e.g. the auto pair, --final faster-whisper,
 and --preview moonshine. The timing model goes to a temp eta.json, never the runtime dir's.
 """
 import io, sys, time, wave, json, os, signal, subprocess, importlib.util, tempfile
@@ -25,6 +25,8 @@ if over:
     _hc.load_config_readonly = _patched
 spec = importlib.util.spec_from_file_location('_better_voice_engine', P + '/engine.py')
 eng_mod = importlib.util.module_from_spec(spec); sys.modules['_better_voice_engine'] = eng_mod; spec.loader.exec_module(eng_mod)
+if over:
+    eng_mod._saved = lambda key: None  # Settings beats config: let --final/--preview apply over the saved picks
 _ETA = Path(tempfile.mkdtemp(prefix='bv-smoke-')) / 'eta.json'
 eng_mod.Turbo._eta_path = staticmethod(lambda: _ETA)
 _reload = eng_mod.Engine._reload_spool

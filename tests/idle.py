@@ -27,6 +27,7 @@ def _patched(*a, **k):
 hc.load_config_readonly = _patched
 spec = importlib.util.spec_from_file_location('_better_voice_engine', P / 'engine.py')
 m = importlib.util.module_from_spec(spec); sys.modules['_better_voice_engine'] = m; spec.loader.exec_module(m)
+m._saved = lambda key: None  # config keys steer this test: treat the live Settings choices as unsaved
 TMP = Path(tempfile.mkdtemp(prefix='bv-idle-'))
 m.Turbo._eta_path = staticmethod(lambda: TMP / 'eta.json')
 m.Engine._reload_spool = lambda self: None
@@ -40,7 +41,7 @@ def check(name, cond, extra=''):
     print('PASS' if cond else 'FAIL', name, extra)
 
 
-# ---- 1. the rule: config idle_unload_minutes wins; else Settings (backends.json profile); else 10 min (any RAM) ----
+# ---- 1. the rule: Settings (backends.json profile) wins; else config idle_unload_minutes; else 10 min (any RAM) ----
 real_saved = m._idle_saved
 CFG['idle_unload_minutes'] = None
 check('default (nothing saved, no config) -> 600 s on any machine', m._idle_unload_s() == 600, str(m._idle_unload_s()))
@@ -48,9 +49,13 @@ for saved, want in ((5, 300), (10, 600), (30, 1800), (0, 0)):
     m._idle_saved = lambda v=saved: v
     check(f'Settings {saved} min -> {want} s', m._idle_unload_s() == want, str(m._idle_unload_s()))
 m._idle_saved = lambda: 30
-for v, want in ((3, 180), ('2.5', 150), (0, 0), (-1, 1800), ('auto', 1800), (True, 1800)):
+for v in (3, '2.5', 0):
     CFG['idle_unload_minutes'] = v
-    check(f'config idle_unload_minutes={v!r} over Settings 30 -> {want} s', m._idle_unload_s() == want, str(m._idle_unload_s()))
+    check(f'Settings 30 beats config idle_unload_minutes={v!r} -> 1800 s', m._idle_unload_s() == 1800, str(m._idle_unload_s()))
+m._idle_saved = lambda: None  # nothing saved in Settings: the config key is the default
+for v, want in ((3, 180), ('2.5', 150), (0, 0), (-1, 600), ('auto', 600), (True, 600)):
+    CFG['idle_unload_minutes'] = v
+    check(f'nothing saved: config idle_unload_minutes={v!r} -> {want} s', m._idle_unload_s() == want, str(m._idle_unload_s()))
 m._idle_saved = real_saved
 
 # ---- 2. real worker: stopped when idle, never while busy/recording, reloaded by the next record start ----
