@@ -66,7 +66,7 @@ check('GET: saved + effective', f['saved'] == f['effective'] == 'mlx-whisper:lar
 q4 = next(o for o in f['options'] if o['id'] == 'mlx-whisper:large-v3-turbo-q4')
 check('GET: missing engine carries its setup command', not q4['installed'] and q4['command'].endswith('setup_runtime.py --add final=mlx-whisper:large-v3-turbo-q4'), q4['command'])
 check('GET: installed engines have no command', all(not o['command'] for o in f['options'] if o['installed']))
-check('GET: no overrides, no last take yet', not f['overridden_by'] and not p['overridden_by'] and r['last'] == {})
+check('GET: no config keys, no last take yet', not f['from_config'] and not p['from_config'] and not f['config_ignored'] and r['last'] == {})
 
 r = c.post(B, json={'final': 'faster-whisper:small.en'})
 d = json.loads((RT / 'backends.json').read_text())
@@ -102,9 +102,29 @@ m._MACHINE = {'os': 'darwin', 'arch': 'arm64', 'macos': 27, 'ram_gb': 32.0}
 
 CFG.update(final_backend='faster-whisper', preview_model='medium')
 g = c.get(B).json()['kinds']
-check('config keys reported as overriding the pick', g['final']['overridden_by'] == ['final_backend=faster-whisper'] and g['preview']['overridden_by'] == ['preview_model=medium'], (g['final']['overridden_by'], g['preview']['overridden_by']))
-check('...and effective shows what really runs', g['final']['effective'].startswith('faster-whisper') and g['final']['saved'] == 'mlx-whisper:large-v3-turbo')
+check('saved picks beat config keys; the keys are reported as not used', g['final']['from_config'] == [] and g['preview']['from_config'] == []
+      and g['final']['config_ignored'] == ['final_backend=faster-whisper'] and g['preview']['config_ignored'] == ['preview_model=medium'], (g['final'], g['preview']['config_ignored']))
+check('...and the saved picks are what runs', g['final']['effective'] == g['final']['saved'] == 'mlx-whisper:large-v3-turbo'
+      and g['preview']['effective'] == 'none' and m._final_chain()[0] == ('mlx-whisper', 'large-v3-turbo'))
+d = json.loads((RT / 'backends.json').read_text())
+saved_prof = d['profile']
+d['profile'] = {}
+(RT / 'backends.json').write_text(json.dumps(d))
+CFG['preview_model'] = 'none'  # (Moonshine medium is not in the fake install set: 'none' shows the key deciding)
+g = c.get(B).json()['kinds']
+check('nothing saved: config keys are the defaults in use (from_config)', g['final']['from_config'] == ['final_backend=faster-whisper']
+      and g['preview']['from_config'] == ['preview_model=none'] and not g['final']['config_ignored'], (g['final']['from_config'], g['preview']['from_config']))
+check('...and they decide what runs', m._final_chain()[0] == ('faster-whisper', 'large-v3-turbo') and m._preview_choice() == ('none', None)
+      and g['final']['effective'] == 'faster-whisper:large-v3-turbo', (m._final_chain(), m._preview_choice()))
+r = c.post(B, json={'final': 'mlx-whisper:large-v3-turbo'})
+d = json.loads((RT / 'backends.json').read_text())
+check('picking final in Settings takes over at once; the config preview default is not frozen into the profile',
+      m._final_chain()[0] == ('mlx-whisper', 'large-v3-turbo') and 'preview' not in d['profile']
+      and m._preview_choice() == ('none', None) and r.json()['kinds']['final']['config_ignored'] == ['final_backend=faster-whisper'], d['profile'])
 CFG.clear()
+check('neither saved nor config (preview): auto (Moonshine small, the pre-registry default)', m._preview_choice() == ('moonshine', 'small'), m._preview_choice())
+d['profile'] = saved_prof
+(RT / 'backends.json').write_text(json.dumps(d))
 
 # no manifest yet: the first save pins the other side to what is in use now
 (RT / 'backends.json').unlink()

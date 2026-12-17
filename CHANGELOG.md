@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased (Settings come first)
+- **Settings is canonical.** A choice saved in Settings → Engines (live preview engine, final engine, Transcribe while recording, Unload when idle) always wins over the `stt.better_voice.*` config keys. A config key is now only a default: it applies while Settings has nothing saved for that item (so headless/CLI-only setups still have a way), and picking in Settings takes over from the next take, no restart. `shared_engine` has no Settings row and stays config-only. Hermes's own `stt.language` / `stt.prompt` / `stt.streaming` are unchanged.
+- Settings no longer says a config key "wins over this choice"; while one is in use it says "Using stt.better_voice.X from your Hermes config until you pick here.", and nothing is selected so any pick (even the one in use) saves.
+- `GET /engines`: `overridden_by` is replaced by `from_config` (config keys in effect because nothing is saved) and `config_ignored` (config keys set but not used because Settings has a choice), on `kinds.preview`, `kinds.final`, `stream` and `idle`.
+- The first engine pick saved in Settings no longer freezes a config default for the other engine into the profile; that side keeps following config until it is picked.
+- `setup_runtime.py` keeps the other Settings choices (Transcribe while recording, Unload when idle) when it records its engine pick, instead of replacing the whole profile; `--add` now points to Settings, not config.
+- Tests: `tests/picker.py`, `stream_setting.py`, `idle.py`, `shared_engine.py`, `engines.py` check saved beats config, unsaved uses config, neither = auto for each item; `tests/engines_view.mjs`, `settings2.mjs`, `idle_view.mjs` check the new notes.
+
 ## Unreleased (hands-free)
 - **Hands-free mode** (Settings → Hands-free, off by default): start it once and talk. The mic stays open; each thing you say becomes a normal take (live words, accurate text in the composer); the message sends when you stop hands-free (or say "send it"); talking again adds to the same message; it keeps listening across turns (**Keep listening after Hermes replies**) and turns itself off after **5 min** without speech (2 / 5 / 15 / 30). Hold-to-talk is unchanged.
 - **Start/stop:** its own key or mouse button (never Space or a hold trigger; works anywhere in the window), a tap on the mic (holding it is still push-to-talk), the Voice dictation menu row (HUD, Portal), ⌘K → **Better Voice: start/stop hands-free**, a Hermes keybinding with the same name (unbound by default; Settings → Keybindings), and optional **double-tap Space** in an empty composer (off by default).

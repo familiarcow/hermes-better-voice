@@ -168,7 +168,9 @@ Recording indicators are always red; everything else follows your Hermes Desktop
 
 ### Config keys (optional)
 
-All under `stt.better_voice` in Hermes's config. A key that is set wins over Settings, and Settings says so.
+All under `stt.better_voice` in Hermes's config. Settings comes first: each key is used only until you choose that item
+in Settings (or setup records an engine pick), and Settings says when one is in use. Choosing in Settings takes over
+at once, no restart; the config line is then ignored. `shared_engine` has no Settings row, so it is config-only.
 
 | Key | Values |
 |---|---|
@@ -176,11 +178,12 @@ All under `stt.better_voice` in Hermes's config. A key that is set wins over Set
 | `preview_model` | a model from `--list`, or `auto`. The older `small` / `medium` / `none` still mean Moonshine at that size, or off. |
 | `final_backend` | `auto` (default) \| `mlx-whisper` \| `faster-whisper` |
 | `final_model` | a model from `--list`, or `auto`. With `final_backend auto`, a `faster-whisper`-only model (`small.en`, `base.en`) selects `faster-whisper`. |
-| `transcribe_while_recording` | `true` \| `false`; overrides Settings' Automatic/On/Off. |
-| `idle_unload_minutes` | Let go of the speech models after this many idle minutes (frees ~2.5 GB); they reload while you start the next take (~1 s). Overrides Settings' **Unload when idle** (default `10`). `0` = keep loaded. |
+| `transcribe_while_recording` | `true` \| `false`; used only until you choose Automatic/On/Off in Settings. |
+| `idle_unload_minutes` | Let go of the speech models after this many idle minutes (frees ~2.5 GB); they reload while you start the next take (~1 s). Used only until you choose **Unload when idle** in Settings (default `10`). `0` = keep loaded. |
 | `shared_engine` | `true` (default) \| `false`: run this profile's models in its own processes instead of the shared engine. |
 
-`auto` uses the pick in `backends.json`. An engine that is selected but not installed is skipped with a warning in
+The engine keys are used only while this profile has no engine pick saved (Settings or setup write it to
+`backends.json`); `auto` then uses the pick setup recorded with the engine install. An engine that is selected but not installed is skipped with a warning in
 the Hermes log. Other useful Hermes keys: `stt.language` (see above) and `stt.prompt` to bias the final text toward
 names and jargon: `hermes config set stt.prompt "Your Company, Colleague Name, ProductName"`.
 
@@ -406,7 +409,7 @@ python tests/duck.py [--real]                           # lower-audio gateway ro
 python3 tests/helper.py [--fake] [--launchagent] [--self-remove]   # the laptop helper (test copy on other ports)
 python3 tests/no_raw_bridge.py                          # plugin.js and the helper never touch Desktop's raw bridge
 node tests/engines_view.mjs                             # Engines section choices and notes
-node tests/idle_view.mjs                                # Unload when idle choices and override note
+node tests/idle_view.mjs                                # Unload when idle choices and config note
 node tests/livefix.mjs                                  # live corrections: confirmed text vs preview tail
 node tests/triggers.mjs                                 # first/second trigger rules
 node tests/duck_client.mjs                              # lower-audio client: hold/renew/release

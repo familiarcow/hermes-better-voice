@@ -99,19 +99,21 @@ for (const [name, fn, where, mode] of [
 // ── 3. Transcribe while recording ──
 check('choices: Automatic / On / Off', STREAM_CHOICES.map(c => c.label).join('/') === 'Automatic/On/Off')
 check('no stream block (older gateway): no row', streamView({ kinds: {} }) === null && streamView(null) === null)
-let v = streamView({ stream: { saved: 'auto', effective: true, auto: true, final_engine: 'mlx-whisper', overridden_by: [] } })
+let v = streamView({ stream: { saved: 'auto', effective: true, auto: true, final_engine: 'mlx-whisper', from_config: [] } })
 check('auto + mlx: Automatic, says on and why', v.value === 'auto' && v.effective && v.note === 'Automatic: on now, because the final engine is Whisper on the Apple GPU (mlx).', v.note)
-v = streamView({ stream: { saved: 'auto', effective: false, auto: false, final_engine: 'faster-whisper', overridden_by: [] } })
+v = streamView({ stream: { saved: 'auto', effective: false, auto: false, final_engine: 'faster-whisper', from_config: [] } })
 check('auto + faster-whisper: says off', v.note.startsWith('Automatic: off now') && v.note.includes('faster-whisper'), v.note)
-v = streamView({ stream: { saved: 'on', effective: true, auto: false, final_engine: 'faster-whisper', overridden_by: [] } })
+v = streamView({ stream: { saved: 'on', effective: true, auto: false, final_engine: 'faster-whisper', from_config: [] } })
 check('On: no note', v.value === 'on' && v.note === '')
-v = streamView({ stream: { saved: 'off', effective: true, auto: true, final_engine: 'mlx-whisper', overridden_by: ['transcribe_while_recording=true'] } })
-check('config override shown like the engine picker does', v.value === 'off' &&
-  v.note === 'Your Hermes config sets stt.better_voice.transcribe_while_recording=true, which wins over this choice (it is on). Remove that line to let this setting decide.', v.note)
-check('garbage saved value shows Automatic', streamView({ stream: { saved: 'x', overridden_by: [] } }).value === 'auto')
+v = streamView({ stream: { saved: 'auto', effective: true, auto: true, final_engine: 'mlx-whisper', from_config: ['transcribe_while_recording=true'] } })
+check('config default (nothing saved): informational note, nothing selected so any pick saves', v.value === '' &&
+  v.note === 'Using stt.better_voice.transcribe_while_recording=true from your Hermes config (on) until you pick here.', v.note)
+v = streamView({ stream: { saved: 'off', effective: false, auto: true, final_engine: 'mlx-whisper', from_config: [], config_ignored: ['transcribe_while_recording=true'] } })
+check('saved Off beats config: Off selected, no config note', v.value === 'off' && v.note === '', JSON.stringify(v))
+check('garbage saved value shows Automatic', streamView({ stream: { saved: 'x', from_config: [] } }).value === 'auto')
 
 // ── 4. engine "add" wording: no "computer Hermes runs on" when it runs here ──
-const rep = { kinds: { final: { options: [{ id: 'mlx-whisper:large-v3-turbo-q4', installed: false, supported: true, size: 4.6e8, command: 'python3 x --add final=mlx-whisper:large-v3-turbo-q4' }, { id: 'faster-whisper:large-v3-turbo', installed: true, supported: true }], recommended: 'faster-whisper:large-v3-turbo', saved: '', effective: 'faster-whisper:large-v3-turbo', overridden_by: [] } } }
+const rep = { kinds: { final: { options: [{ id: 'mlx-whisper:large-v3-turbo-q4', installed: false, supported: true, size: 4.6e8, command: 'python3 x --add final=mlx-whisper:large-v3-turbo-q4' }, { id: 'faster-whisper:large-v3-turbo', installed: true, supported: true }], recommended: 'faster-whisper:large-v3-turbo', saved: '', effective: 'faster-whisper:large-v3-turbo', from_config: [] } } }
 check('same computer: "in Terminal"', engineView('final', rep, 'local').add.text.endsWith('Add it by running this in Terminal:'), engineView('final', rep, 'local').add.text)
 check('another computer: says which computer', engineView('final', rep, 'remote').add.text.includes('on the computer Hermes runs on'))
 check('unknown: says which computer', engineView('final', rep, 'unknown').add.text.includes('on the computer Hermes runs on'))

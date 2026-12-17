@@ -321,11 +321,17 @@ time.sleep(0.5)
 check('Keep loaded: still loaded after a day idle', loaded() and fin.alive())
 CFG['stt']['better_voice']['idle_unload_minutes'] = 3
 r = m.engines_report()
-check('config idle_unload_minutes wins and is reported as an override',
-      r['idle'] == {'saved': 0, 'effective': 3, 'overridden_by': ['idle_unload_minutes=3']}, str(r['idle']))
+check('saved Keep loaded beats config idle_unload_minutes=3 (reported as not used)',
+      r['idle'] == {'saved': 0, 'effective': 0, 'from_config': [], 'config_ignored': ['idle_unload_minutes=3']}, str(r['idle']))
+mani = m._backends().read_manifest(m._rt())
+del mani['profile']['idle_unload_minutes']
+(m._rt() / 'backends.json').write_text(json.dumps(mani))
+r = m.engines_report()
+check('nothing saved: config idle_unload_minutes=3 is the default in use (from_config)',
+      r['idle'] == {'saved': 10, 'effective': 3, 'from_config': ['idle_unload_minutes=3'], 'config_ignored': []}, str(r['idle']))
 clock.off += 181
 e.sweep()
-check('override 3 min: unloaded after 3 min idle', wait(lambda: not loaded(), 5))
+check('config default 3 min: unloaded after 3 min idle', wait(lambda: not loaded(), 5))
 del CFG['stt']['better_voice']['idle_unload_minutes']
 for bad in ('7', 'x', True, 2.5, None.__class__):
     try:
@@ -351,7 +357,7 @@ app = FastAPI(); app.include_router(api.router, prefix='/api/plugins/better-voic
 c = TestClient(app); EP = '/api/plugins/better-voice/engines'
 r = c.post(EP, json={'idle_unload_minutes': '30'})
 check('POST /engines idle_unload_minutes=30 saves it', r.status_code == 200 and r.json()['idle']['saved'] == 30, r.text[:120])
-check('GET /engines reads it back', c.get(EP).json()['idle'] == {'saved': 30, 'effective': 30, 'overridden_by': []})
+check('GET /engines reads it back', c.get(EP).json()['idle'] == {'saved': 30, 'effective': 30, 'from_config': [], 'config_ignored': []})
 r = c.post(EP, json={'idle_unload_minutes': '7'})
 check('POST /engines refuses a value Settings does not offer', r.status_code == 400 and r.json()['error'] == 'bad_idle_unload_minutes', r.text)
 r = c.post(EP, json={'idle_unload_minutes': '0'})
@@ -397,7 +403,7 @@ own = json.loads((m._rt() / 'backends.json').read_text())['profile']
 check('_pick: a profile that never chose an engine gets the install\'s (setup\'s) picks',
       'final' not in own and m._pick('final') == {'backend': 'mlx-whisper', 'model': 'large-v3-turbo'} and m._pick('preview') == {'backend': 'none'})
 check("_pick: nothing else is inherited (C's idle stays its own 10, stream its own auto)",
-      m._idle_saved() == 10 and m._stream_saved() == 'auto', f'{m._idle_saved()} {m._stream_saved()}')
+      m._idle_saved() == 10 and m._stream_saved() is None, f'{m._idle_saved()} {m._stream_saved()}')
 mp = json.loads((m._rt() / 'backends.json').read_text())
 mp['profile']['final'] = {'backend': 'faster-whisper', 'model': 'small'}
 (m._rt() / 'backends.json').write_text(json.dumps(mp))

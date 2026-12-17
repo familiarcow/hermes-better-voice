@@ -237,6 +237,13 @@ def _pick(kind):
     return p if isinstance(p, dict) else {}
 
 
+def _saved(key):
+    """This profile's own Settings choice for key (profile.<key> in $RT/backends.json; setup and Settings both write
+    it), or None when nothing is saved. Settings is canonical: a saved choice always beats a stt.better_voice config
+    key, which only applies while nothing is saved here."""
+    return (_backends().read_manifest(_rt()).get('profile') or {}).get(key)
+
+
 def _run_dir():
     """The shared engine's socket dir (0700), one per user for every profile: run/ in the Hermes root's runtime dir,
     i.e. ~/.hermes/better-voice/run, or ~/.hermes/live-whisper/run on a pre-rename install. (Never a new
@@ -298,15 +305,22 @@ def _shared_status():
 def _preview_choice():
     """(backend, model) for the live preview, or ('none', None).
 
-    Priority: stt.better_voice.preview_backend (or preview_engine) > the older preview_model: small|medium|none
-    (= Moonshine at that size, or off) > the profile setup wrote to $RT/backends.json (see _pick) > Moonshine small (the
-    pre-registry default). Only installed engines are used; a configured one that is missing falls through."""
+    Priority: the Settings choice (this profile's profile.preview in $RT/backends.json) > stt.better_voice.preview_backend
+    (or preview_engine) > the older preview_model: small|medium|none (= Moonshine at that size, or off) > the pick setup
+    recorded with the engine install (see _pick) > Moonshine small (the pre-registry default). Config keys are defaults
+    only: they apply while Settings has nothing saved. Only installed engines are used; a missing one falls through."""
     try:
         bk = _backends()
         ert = _ert()
-        s = _bv_cfg()
-        b = _cfg_str(s, 'preview_backend', 'preview_engine')
-        m = _cfg_str(s, 'preview_model')
+        own = _saved('preview')
+        if isinstance(own, dict) and own.get('backend'):
+            if own['backend'] == 'none':
+                return ('none', None)
+            b, m = 'auto', 'auto'  # Settings decides; config is not read
+        else:
+            s = _bv_cfg()
+            b = _cfg_str(s, 'preview_backend', 'preview_engine')
+            m = _cfg_str(s, 'preview_model')
         if b == 'none' or (b == 'auto' and m == 'none'):
             return ('none', None)
         cands = []
@@ -418,13 +432,18 @@ def _fw_available():
 
 def _final_chain(model=None, prompt=None, language=None):
     """Ordered [(backend, model)] for one final pass: the chosen engine first, then in-process faster-whisper as the
-    fallback. Priority: per-take model > stt.better_voice.final_backend/final_model > the profile setup wrote to
-    $RT/backends.json (see _pick) > faster-whisper (exactly the pre-registry behaviour when there is no manifest)."""
+    fallback. Priority: per-take model > the Settings choice (this profile's profile.final in $RT/backends.json) >
+    stt.better_voice.final_backend/final_model (defaults only: used while Settings has nothing saved) > the pick setup
+    recorded with the engine install (see _pick) > faster-whisper (the pre-registry behaviour when there is no manifest)."""
     bk = _backends()
     ert = _ert()
-    s = _bv_cfg()
-    b = _cfg_str(s, 'final_backend', 'final_engine')
-    fm = _cfg_str(s, 'final_model')
+    own = _saved('final')
+    if isinstance(own, dict) and own.get('backend'):
+        b, fm = 'auto', 'auto'  # Settings decides; config is not read
+    else:
+        s = _bv_cfg()
+        b = _cfg_str(s, 'final_backend', 'final_engine')
+        fm = _cfg_str(s, 'final_model')
     want = model or (None if fm == 'auto' else fm)
     prof = _pick('final')
     order = []
@@ -482,8 +501,10 @@ def _final_chain(model=None, prompt=None, language=None):
 
 # ---- engine picker (GET/POST /api/plugins/better-voice/engines) ------------------------------------------------
 # The choice is the `profile` in $RT/backends.json, the same record setup_runtime.py writes and _preview_choice() /
-# _final_chain() read on every take (no cache), so a change applies to the next take without a restart. Config keys
-# (stt.better_voice.*_backend / *_model) still win over it; the report says when they do. Never edits config.yaml.
+# _final_chain() read on every take (no cache), so a change applies to the next take without a restart. Settings is
+# canonical: config keys (stt.better_voice.*_backend / *_model, transcribe_while_recording, idle_unload_minutes) are
+# defaults used only while Settings has nothing saved for that item; the report lists them under from_config then, and
+# under config_ignored once a Settings choice replaces them. Never edits config.yaml.
 _LAST = {}
 _PICK_LOCK = threading.Lock()
 _MACHINE = None
@@ -516,8 +537,8 @@ def setup_command(kind, name, model):
     return f'python3 {d}/setup_runtime.py --add {kind}={name}:{model}'
 
 
-def _overrides():
-    """Config keys that win over the Settings pick: {'preview': [...], 'final': [...]} of 'key=value' strings."""
+def _config_engine_keys():
+    """The engine keys set in stt.better_voice: {'preview': [...], 'final': [...]} of 'key=value' strings."""
     s = _bv_cfg()
     bk = _backends()
     out = {'preview': [], 'final': []}
@@ -534,6 +555,12 @@ def _overrides():
     if fm != 'auto':
         out['final'].append(f'final_model={fm}')
     return out
+
+
+def _cfg_split(saved, keys):
+    """Report fields for one item: from_config = config keys in effect (Settings has nothing saved), config_ignored =
+    config keys set but not used because Settings has a saved choice (shown so a stale config line isn't a mystery)."""
+    return {'from_config': [] if saved else list(keys), 'config_ignored': list(keys) if saved else []}
 
 
 def engines_report():
@@ -555,7 +582,7 @@ def engines_report():
         eff_f = chain[0] if chain else ('none', None)
     except Exception:
         eff_f = ('unknown', None)
-    over = _overrides()
+    keys = _config_engine_keys()
     for kind, reg in (('preview', bk.PREVIEW), ('final', bk.FINAL)):
         opts = []
         for name, e in reg.items():
@@ -574,16 +601,18 @@ def engines_report():
             'recommended': f'{r[0]}:{r[1]}' if r[1] else r[0],
             'saved': (f"{p['backend']}:{p['model']}" if p.get('model') else p['backend']) if p.get('backend') else '',
             'effective': f'{e[0]}:{e[1]}' if e[1] else e[0],
-            'overridden_by': over[kind],
         }
+        out['kinds'][kind].update(_cfg_split(bool(p.get('backend')), keys[kind]))
     try:
         out['stream'] = _stream_state(eff_f[0] if eff_f[0] not in ('none', 'unknown') else '')
     except Exception:
-        out['stream'] = {'saved': 'auto', 'effective': False, 'auto': False, 'final_engine': '', 'overridden_by': []}
+        out['stream'] = {'saved': 'auto', 'effective': False, 'auto': False, 'final_engine': '', 'from_config': [],
+                         'config_ignored': []}
     try:
         out['idle'] = _idle_state()
     except Exception:
-        out['idle'] = {'saved': IDLE_UNLOAD_DEFAULT_MIN, 'effective': IDLE_UNLOAD_DEFAULT_MIN, 'overridden_by': []}
+        out['idle'] = {'saved': IDLE_UNLOAD_DEFAULT_MIN, 'effective': IDLE_UNLOAD_DEFAULT_MIN, 'from_config': [],
+                       'config_ignored': []}
     out['shared'] = {'enabled': _shared_enabled()}
     out['last'] = dict(_LAST)
     return out
@@ -631,9 +660,12 @@ def set_engines(preview=None, final=None, stream=None, idle=None):
         if (rt / bk.MANIFEST).exists() and not d:
             raise ValueError('manifest_unreadable')  # never clobber a file we could not parse
         prof = d.get('profile') if isinstance(d.get('profile'), dict) else {}
-        if picks and 'preview' not in prof and 'preview' not in picks:
-            picks['preview'] = _preview_choice()  # first save: pin what is in use now for the side not being set
-        if picks and 'final' not in prof and 'final' not in picks:
+        # first save: pin what is in use now for the side not being set, unless a config key supplies that side (then
+        # it stays a config default until it is picked here, instead of being frozen into Settings unasked)
+        keys = _config_engine_keys()
+        if picks and 'preview' not in prof and 'preview' not in picks and not keys['preview']:
+            picks['preview'] = _preview_choice()
+        if picks and 'final' not in prof and 'final' not in picks and not keys['final']:
             c = _final_chain()
             picks['final'] = c[0] if c else ('faster-whisper', 'large-v3-turbo')
         for kind, (name, model) in picks.items():
@@ -668,13 +700,15 @@ STREAM_AUTO_ENGINES = ('mlx-whisper',)  # Automatic = on with these final engine
 
 
 def _stream_saved():
-    """The Settings choice for transcribe while recording: profile.transcribe_while_recording in backends.json."""
-    v = (_backends().read_manifest(_rt()).get('profile') or {}).get('transcribe_while_recording')
-    return v if v in STREAM_MODES else 'auto'
+    """The Settings choice for transcribe while recording (profile.transcribe_while_recording in backends.json):
+    auto|on|off, or None when nothing is saved."""
+    v = _saved('transcribe_while_recording')
+    return v if v in STREAM_MODES else None
 
 
-def _stream_override():
-    """stt.better_voice.transcribe_while_recording from config (wins over Settings): True/False, or None when unset."""
+def _stream_config():
+    """stt.better_voice.transcribe_while_recording from config (a default, used only while Settings has nothing
+    saved): True/False, or None when unset."""
     s = _bv_cfg()
     if 'transcribe_while_recording' not in s:
         return None
@@ -683,8 +717,8 @@ def _stream_override():
 
 
 def _stream_state(final_engine=None):
-    """{'saved', 'effective', 'auto', 'overridden_by'}: what Settings shows and what the next take does.
-    final_engine = the engine the take will use (None = look it up now)."""
+    """{'saved', 'effective', 'auto', 'final_engine', 'from_config', 'config_ignored'}: what Settings shows and what the
+    next take does. final_engine = the engine the take will use (None = look it up now)."""
     saved = _stream_saved()
     if final_engine is None:
         try:
@@ -693,19 +727,20 @@ def _stream_state(final_engine=None):
         except Exception:
             final_engine = ''
     auto = final_engine in STREAM_AUTO_ENGINES
-    over = _stream_override()
-    if over is not None:
-        eff, by = over, [f"transcribe_while_recording={'true' if over else 'false'}"]
+    cfg = _stream_config()
+    keys = [f"transcribe_while_recording={'true' if cfg else 'false'}"] if cfg is not None else []
+    if saved is None and cfg is not None:
+        eff = cfg
     else:
-        eff, by = (auto if saved == 'auto' else saved == 'on'), []
-    return {'saved': saved, 'effective': bool(eff), 'auto': bool(auto), 'final_engine': final_engine or '',
-            'overridden_by': by}
+        eff = auto if (saved or 'auto') == 'auto' else saved == 'on'
+    return {'saved': saved or 'auto', 'effective': bool(eff), 'auto': bool(auto), 'final_engine': final_engine or '',
+            **_cfg_split(saved is not None, keys)}
 
 
 def _streaming_enabled():
-    """Transcribe while recording for a new take. Read per take (no restart): config
-    stt.better_voice.transcribe_while_recording wins; else the Settings choice (profile in backends.json):
-    on / off / auto (default) = on when the final engine is mlx-whisper."""
+    """Transcribe while recording for a new take. Read per take (no restart): the Settings choice (profile in
+    backends.json): on / off / auto = on when the final engine is mlx-whisper; while nothing is saved there,
+    stt.better_voice.transcribe_while_recording from config if set; else auto."""
     return _stream_state()['effective']
 
 
@@ -723,13 +758,14 @@ def _parse_idle(v):
 
 
 def _idle_saved():
-    """The Settings choice (profile.idle_unload_minutes in backends.json); IDLE_UNLOAD_DEFAULT_MIN when unset."""
-    v = (_backends().read_manifest(_rt()).get('profile') or {}).get('idle_unload_minutes')
-    return v if (isinstance(v, int) and not isinstance(v, bool) and v in IDLE_CHOICES) else IDLE_UNLOAD_DEFAULT_MIN
+    """The Settings choice (profile.idle_unload_minutes in backends.json), or None when nothing is saved."""
+    v = _saved('idle_unload_minutes')
+    return v if (isinstance(v, int) and not isinstance(v, bool) and v in IDLE_CHOICES) else None
 
 
-def _idle_override():
-    """stt.better_voice.idle_unload_minutes from config (wins over Settings): minutes >= 0 (0 = never), or None."""
+def _idle_config():
+    """stt.better_voice.idle_unload_minutes from config (a default, used only while Settings has nothing saved):
+    minutes >= 0 (0 = never), or None."""
     v = _bv_cfg().get('idle_unload_minutes')
     if isinstance(v, str):
         try:
@@ -742,17 +778,19 @@ def _idle_override():
 
 
 def _idle_state():
-    """{'saved', 'effective', 'overridden_by'} in minutes (0 = keep loaded): what Settings shows."""
-    saved, over = _idle_saved(), _idle_override()
-    if over is not None:
-        return {'saved': saved, 'effective': over,
-                'overridden_by': [f'idle_unload_minutes={int(over) if float(over).is_integer() else over}']}
-    return {'saved': saved, 'effective': saved, 'overridden_by': []}
+    """{'saved', 'effective', 'from_config', 'config_ignored'} in minutes (0 = keep loaded): what Settings shows."""
+    saved, cfg = _idle_saved(), _idle_config()
+    keys = [f'idle_unload_minutes={int(cfg) if float(cfg).is_integer() else cfg}'] if cfg is not None else []
+    if saved is None:
+        eff = cfg if cfg is not None else IDLE_UNLOAD_DEFAULT_MIN
+        return {'saved': IDLE_UNLOAD_DEFAULT_MIN, 'effective': eff, **_cfg_split(False, keys)}
+    return {'saved': saved, 'effective': saved, **_cfg_split(True, keys)}
 
 
 def _idle_unload_s():
     """Seconds after which this profile lets go of an idle model (preview and final); 0 = keep loaded.
-    stt.better_voice.idle_unload_minutes wins; else Settings > Engines > Unload when idle; else 10 minutes."""
+    Settings > Engines > Unload when idle; while nothing is saved there, stt.better_voice.idle_unload_minutes from
+    config; else 10 minutes."""
     return float(_idle_state()['effective']) * 60
 
 

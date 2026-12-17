@@ -85,7 +85,9 @@ bk.read_manifest = lambda rt: {'profile': {'preview': {'backend': 'sherpa-fastco
 if have_mlx:
     check('profile -> mlx-whisper first, faster-whisper fallback', m._final_chain() == [('mlx-whisper', 'large-v3-turbo')] + ([('faster-whisper', 'large-v3-turbo')] if have_fw else []), m._final_chain())
     cfg(final_backend='faster-whisper')
-    check('final_backend=faster-whisper wins over the profile', m._final_chain()[0] == ('faster-whisper', 'large-v3-turbo'))
+    check('the saved profile (Settings) beats final_backend=faster-whisper', m._final_chain()[0] == ('mlx-whisper', 'large-v3-turbo'))
+    bk.read_manifest = lambda rt: {'profile': {'preview': {'backend': 'sherpa-fastconformer', 'model': '80ms'}}}
+    check('final_backend=faster-whisper applies while Settings has no final pick', m._final_chain()[0] == ('faster-whisper', 'large-v3-turbo'))
     cfg(final_model='small.en')
     check('older final_model small.en (a faster-whisper model) -> faster-whisper', m._final_chain()[0] == ('faster-whisper', 'small.en'), m._final_chain())
     cfg(final_backend='mlx-whisper', final_model='large-v3-turbo-q4')
@@ -96,6 +98,11 @@ if have_mlx:
 if have_sherpa:
     cfg()
     check('profile -> sherpa preview', m._preview_choice() == ('sherpa-fastconformer', '80ms'))
+    cfg(preview_model='medium')
+    check('the saved preview (Settings) beats preview_model=medium', m._preview_choice() == ('sherpa-fastconformer', '80ms'))
+    cfg()
+bk.read_manifest = lambda rt: {}  # from here on nothing is saved in Settings: config keys are the defaults in use
+if have_sherpa:
     cfg(preview_model='medium')
     check('older preview_model medium -> Moonshine medium', m._preview_choice() == ('moonshine', 'medium'))
     cfg(preview_backend='moonshine')

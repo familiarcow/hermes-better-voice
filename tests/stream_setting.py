@@ -1,6 +1,6 @@
 """Settings → Engines → "Transcribe while recording" (Automatic / On / Off): stored as profile.transcribe_while_recording
-in backends.json through POST /engines, read per take (no restart), config stt.better_voice.transcribe_while_recording
-still wins and is reported as an override. Runs against a TEMP runtime dir with a fake "installed" set: never touches
+in backends.json through POST /engines, read per take (no restart). Settings is canonical: config
+stt.better_voice.transcribe_while_recording is only a default, used (and reported as from_config) while nothing is saved. Runs against a TEMP runtime dir with a fake "installed" set: never touches
 the live backends.json, config.yaml, venvs or models, and decodes nothing.
 
 Usage: hermes-venv-python -I stream_setting.py
@@ -70,7 +70,7 @@ def take_stream():
 
 st = c.get(B).json()['stream']
 check('default: Automatic, on with mlx-whisper', st['saved'] == 'auto' and st['effective'] is True and st['auto'] is True
-      and st['final_engine'] == 'mlx-whisper' and st['overridden_by'] == [], st)
+      and st['final_engine'] == 'mlx-whisper' and st['from_config'] == [] and st['config_ignored'] == [], st)
 check('...and a new take streams', take_stream() is True)
 
 c.post(B, json={'final': 'faster-whisper:large-v3-turbo'})
@@ -98,14 +98,33 @@ check('rejected POSTs change nothing', (RT / 'backends.json').read_text() == bef
 
 CFG['transcribe_while_recording'] = True
 st = c.get(B).json()['stream']
-check('config true overrides Off, and is reported', st['effective'] is True and st['saved'] == 'off'
-      and st['overridden_by'] == ['transcribe_while_recording=true'], st)
+check('saved Off beats config true; the config line is reported as not used', st['effective'] is False and st['saved'] == 'off'
+      and st['from_config'] == [] and st['config_ignored'] == ['transcribe_while_recording=true'], st)
+check('...a new take does not stream', take_stream() is False)
+d = json.loads((RT / 'backends.json').read_text())
+del d['profile']['transcribe_while_recording']
+(RT / 'backends.json').write_text(json.dumps(d))
+st = c.get(B).json()['stream']
+check('nothing saved: config true is the default in use (from_config)', st['effective'] is True and st['saved'] == 'auto'
+      and st['from_config'] == ['transcribe_while_recording=true'] and st['config_ignored'] == [], st)
 check('...a new take streams', take_stream() is True)
 CFG['transcribe_while_recording'] = 'off'
-check('config "off" (string) overrides too', c.get(B).json()['stream']['overridden_by'] == ['transcribe_while_recording=false'])
+st = c.get(B).json()['stream']
+check('nothing saved: config "off" (string) applies (mlx would be Automatic on)', st['effective'] is False
+      and st['from_config'] == ['transcribe_while_recording=false'], st)
+r = c.post(B, json={'transcribe_while_recording': 'auto'})
+st = r.json()['stream']
+check('picking Automatic in Settings takes over at once (no restart)', st['effective'] is True and st['from_config'] == []
+      and st['config_ignored'] == ['transcribe_while_recording=false'] and take_stream() is True, st)
+d = json.loads((RT / 'backends.json').read_text())
+del d['profile']['transcribe_while_recording']
+(RT / 'backends.json').write_text(json.dumps(d))
 CFG['transcribe_while_recording'] = 'maybe'
-check('unparseable config value is ignored (Settings decides)', c.get(B).json()['stream']['overridden_by'] == [])
+st = c.get(B).json()['stream']
+check('unparseable config value is ignored (auto)', st['from_config'] == [] and st['effective'] is True, st)
 CFG.clear()
+st = c.get(B).json()['stream']
+check('neither saved nor config: Automatic', st['saved'] == 'auto' and st['effective'] is True and st['from_config'] == [], st)
 
 (RT / 'backends.json').unlink()
 r = c.post(B, json={'transcribe_while_recording': 'on'})
@@ -113,7 +132,7 @@ d = json.loads((RT / 'backends.json').read_text())
 check('first save of only this setting does not pin the engines', r.status_code == 200 and d['profile'] == {'transcribe_while_recording': 'on'}, d)
 check('...and the engines resolve exactly as with no profile', m._final_chain()[0] == ('faster-whisper', 'large-v3-turbo'), m._final_chain())
 (RT / 'backends.json').write_text(json.dumps({'profile': {'transcribe_while_recording': 'sideways'}}))
-check('garbage saved value reads as Automatic', m._stream_saved() == 'auto')
+check('garbage saved value reads as nothing saved (Automatic)', m._stream_saved() is None and m._stream_state('')['saved'] == 'auto')
 check('no stray temp files', sorted(x.name for x in RT.iterdir()) == ['backends.json'])
 
 print('ALL PASS' if ok else 'SOME FAILED')

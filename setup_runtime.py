@@ -373,10 +373,13 @@ def record_install(kind, name, model):
 
 
 def record_profile(preview, final, language=''):
+    """Save setup's engine pick where Settings reads it (profile in backends.json; Settings is canonical, so setup
+    never writes stt.better_voice.* config keys). The other Settings choices in the profile are kept."""
     d = bk.read_manifest(RT)
     d['version'] = 1
-    d['profile'] = {'preview': {'backend': preview[0], 'model': preview[1]},
-                    'final': {'backend': final[0], 'model': final[1]}}
+    prof = d.get('profile') if isinstance(d.get('profile'), dict) else {}
+    prof.update(preview={'backend': preview[0], 'model': preview[1]}, final={'backend': final[0], 'model': final[1]})
+    d['profile'] = prof
     d['language'] = language or None   # stt.language at setup time; the engine uses it when config has none
     d['detected'] = bk.detect()
     write_manifest(d)
@@ -744,7 +747,8 @@ def main():
                 if name != 'none':
                     install(kind, name, model)
             if not (a.preview or a.final or a.live):
-                print('\nDone. The profile (what `auto` uses) is unchanged; select the new engine in config to use it.')
+                print('\nDone. Your engine choice is unchanged; pick the new engine in Settings > Plugins > Better Voice > '
+                      'Engines to use it.')
                 return
         set_lang = bk.norm_language(a.language) if a.language else ''
         if a.language and not (set_lang.isalpha() and 2 <= len(set_lang) <= 3):
