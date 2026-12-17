@@ -18,8 +18,8 @@ downloading or changing anything. It is safe to run again.
 
 **Not on an Apple Silicon Mac?** Read **[docs/SETUP.md](docs/SETUP.md)** first. It has one path per kind of computer
 (Intel Mac, Windows, Windows on ARM, Linux, Linux ARM, Hermes on another computer), what works there, and what to
-use when it doesn't. Better Voice has only been tested on Apple Silicon; Windows needs a few extra steps today, and
-Intel Macs and Windows on ARM have no engine yet.
+use when it doesn't. Better Voice has only been tested on Apple Silicon; Intel Macs and Windows on ARM have no
+engine yet. What's coming next: **[docs/ROADMAP.md](docs/ROADMAP.md)**.
 
 Prefer to be walked through it? Enable the plugin (`hermes plugins enable better-voice`) and tell Hermes
 **"set up Better Voice"**. The `better-voice-setup` skill runs the same setup, explains the engine choice and asks
