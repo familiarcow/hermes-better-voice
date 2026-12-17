@@ -31,7 +31,7 @@ let r = report({
     options: [opt('faster-whisper:large-v3-turbo', true), opt('mlx-whisper:large-v3-turbo', true),
               opt('mlx-whisper:large-v3-turbo-q4', false, true, 4.6e8), opt('other:x', true, false)],
     recommended: 'mlx-whisper:large-v3-turbo', saved: 'mlx-whisper:large-v3-turbo', effective: 'mlx-whisper:large-v3-turbo',
-    overridden_by: []
+    from_config: []
   }
 })
 let v = engineView('final', r)
@@ -46,23 +46,28 @@ check('preview kind absent -> null', engineView('preview', r) === null)
 r = report({
   final: {
     options: [opt('faster-whisper:small.en', false, true, 4.9e8), opt('faster-whisper:large-v3-turbo', true), opt('mlx-whisper:large-v3-turbo', false)],
-    recommended: 'mlx-whisper:large-v3-turbo', saved: '', effective: 'faster-whisper:large-v3-turbo', overridden_by: ['final_backend=faster-whisper']
+    recommended: 'mlx-whisper:large-v3-turbo', saved: '', effective: 'faster-whisper:large-v3-turbo', from_config: ['final_backend=faster-whisper']
   }
 })
 v = engineView('final', r)
 check('recommended-missing note first', v.add.text.startsWith('Recommended for this machine') && v.add.command.endsWith('mlx-whisper:large-v3-turbo') && v.add.text.includes('+1 more'), v.add.text)
-check('no saved pick -> shows effective', v.value === 'faster-whisper:large-v3-turbo')
-check('config override note', v.override.includes('stt.better_voice.final_backend=faster-whisper'), v.override)
+check('config default in use -> nothing selected, so any pick (even the engine in use) saves', v.value === '')
+check('config note is informational', v.override === 'Using stt.better_voice.final_backend=faster-whisper from your Hermes config until you pick here.', v.override)
+check('never says config wins', !/wins/.test(v.override))
+r.kinds.final.from_config = []
+check('no saved pick, no config -> shows effective', engineView('final', r).value === 'faster-whisper:large-v3-turbo')
 
-// 3. preview: Off choice; effective differs from saved (config override) -> in-use note
+// 3. preview: Off choice; effective differs from saved (e.g. saved engine missing) -> in-use note; a config key that
+// Settings replaced (config_ignored) shows no note
 r = report({
   preview: {
     options: [opt('moonshine:small', true), opt('sherpa-fastconformer:80ms', true)],
-    recommended: 'sherpa-fastconformer:80ms', saved: 'sherpa-fastconformer:80ms', effective: 'moonshine:medium', overridden_by: ['preview_model=medium']
+    recommended: 'sherpa-fastconformer:80ms', saved: 'sherpa-fastconformer:80ms', effective: 'moonshine:medium', from_config: [], config_ignored: ['preview_model=medium']
   }
 })
 v = engineView('preview', r)
 check('preview has Off', v.choices.at(-1).id === 'none')
+check('saved choice beats a config key: no config note, saved pick selected', v.override === '' && v.value === 'sherpa-fastconformer:80ms', v.override)
 check('in-use note when effective differs', v.inUse.includes('Moonshine · medium'), v.inUse)
 check('nothing missing -> no add note', v.add === null)
 r.kinds.preview.saved = 'none'

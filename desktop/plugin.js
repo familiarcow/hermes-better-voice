@@ -779,7 +779,8 @@ export const engineName = id => {
 }
 const fmtSize = b => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b > 0 ? `${Math.round(b / 1e6)} MB` : '')
 // kind: 'preview' | 'final'. Returns the dropdown's choices (installed + supported only) and value, plus the notes
-// to show under it: config override, what is actually in use when that differs, and one missing engine to add.
+// to show under it: the config default in use (Settings has nothing saved yet), what is actually in use when that
+// differs, and one missing engine to add. Settings is canonical: a choice saved here always beats a config key.
 // where: 'local' (Hermes runs on this computer: plain wording) | 'remote' | 'unknown' (say which computer).
 export function engineView(kind, report, where) {
   const k = report && report.kinds && report.kinds[kind]
@@ -788,8 +789,9 @@ export function engineView(kind, report, where) {
   const choices = opts.map(o => ({ id: o.id, label: engineName(o.id) + (o.id === k.recommended ? ' (recommended)' : '') }))
   if (kind === 'preview') choices.push({ id: 'none', label: 'Off' + (k.recommended === 'none' ? ' (recommended)' : '') })
   const has = id => choices.some(c => c.id === id)
-  const value = has(k.saved) ? k.saved : has(k.effective) ? k.effective : ''
-  const over = (k.overridden_by || []).map(s => `stt.better_voice.${s}`)
+  const cfg = k.from_config || []
+  // while a config default is in use nothing is selected, so picking any engine (even the one in use) saves it here
+  const value = has(k.saved) ? k.saved : !cfg.length && has(k.effective) ? k.effective : ''
   const missing = (k.options || []).filter(o => o.supported && !o.installed && o.command)
   missing.sort((a, b) => (b.id === k.recommended) - (a.id === k.recommended))
   let add = null
@@ -808,13 +810,20 @@ export function engineView(kind, report, where) {
   return {
     choices,
     value,
-    override: over.length ? `Your Hermes config sets ${over.join(', ')}, which wins over this choice.` : '',
+    override: fromConfigNote(cfg),
     inUse: k.effective && k.effective !== value ? `In use now: ${engineName(k.effective)}` : '',
     add
   }
 }
+// Informational note while a stt.better_voice config key is in effect because nothing is saved in Settings yet
+// (keys: 'name=value' strings from the report's from_config), or ''. Never says config "wins": a pick here replaces it.
+export function fromConfigNote(keys, now) {
+  if (!keys || !keys.length) return ''
+  return `Using ${keys.map(k => `stt.better_voice.${k}`).join(', ')} from your Hermes config${now ? ` (${now})` : ''} until you pick here.`
+}
 // Settings → Engines → "Transcribe while recording" from report.stream ({saved: auto|on|off, effective, auto,
-// final_engine, overridden_by}). value = the saved choice; note = config override, or what Automatic does right now.
+// final_engine, from_config}). value = the saved choice ('' while a config default is in use, so any pick saves);
+// note = the config default in use, or what Automatic does right now.
 export const STREAM_CHOICES = [
   { id: 'auto', label: 'Automatic' },
   { id: 'on', label: 'On' },
@@ -823,17 +832,16 @@ export const STREAM_CHOICES = [
 export function streamView(report) {
   const s = report && report.stream
   if (!s) return null
-  const value = STREAM_CHOICES.some(c => c.id === s.saved) ? s.saved : 'auto'
-  const over = (s.overridden_by || []).map(x => `stt.better_voice.${x}`)
+  const cfg = s.from_config || []
+  const value = cfg.length ? '' : STREAM_CHOICES.some(c => c.id === s.saved) ? s.saved : 'auto'
   let note = ''
-  if (over.length)
-    note = `Your Hermes config sets ${over.join(', ')}, which wins over this choice (it is ${s.effective ? 'on' : 'off'}). Remove that line to let this setting decide.`
+  if (cfg.length) note = fromConfigNote(cfg, s.effective ? 'on' : 'off')
   else if (value === 'auto')
     note = `Automatic: ${s.effective ? 'on' : 'off'} now` + (s.final_engine ? `, because the final engine is ${engineName(s.final_engine)}.` : '.')
   return { value, note, effective: !!s.effective }
 }
-// Settings → Engines → "Unload when idle" from report.idle ({saved, effective, overridden_by}; minutes, 0 = keep
-// loaded). value = the saved choice; note = the config override when there is one.
+// Settings → Engines → "Unload when idle" from report.idle ({saved, effective, from_config}; minutes, 0 = keep
+// loaded). value = the saved choice ('' while a config default is in use); note = that config default.
 export const IDLE_CHOICES = [
   { id: '5', label: '5 min' },
   { id: '10', label: '10 min' },
@@ -843,13 +851,10 @@ export const IDLE_CHOICES = [
 export function idleView(report) {
   const s = report && report.idle
   if (!s) return null
-  const value = IDLE_CHOICES.some(c => c.id === String(s.saved)) ? String(s.saved) : '10'
-  const over = (s.overridden_by || []).map(x => `stt.better_voice.${x}`)
+  const cfg = s.from_config || []
+  const value = cfg.length ? '' : IDLE_CHOICES.some(c => c.id === String(s.saved)) ? String(s.saved) : '10'
   const eff = Number(s.effective)
-  const now = eff > 0 ? `they unload after ${eff} min` : 'they stay loaded'
-  const note = over.length
-    ? `Your Hermes config sets ${over.join(', ')}, which wins over this choice (${now}). Remove that line to let this setting decide.`
-    : ''
+  const note = fromConfigNote(cfg, eff > 0 ? `they unload after ${eff} min` : 'they stay loaded')
   return { value, note }
 }
 // "Last take" line from report.last ({preview, final, fallback, source, error}), or '' before any dictation.
