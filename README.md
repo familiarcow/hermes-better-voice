@@ -234,16 +234,28 @@ Hold-to-talk keeps working as before.
   off and send what it put in the composer. A take still being transcribed lands first, in order, then the
   message goes to the chat it belongs to; if Hermes is still replying it waits and goes right after. A cough as
   the last take doesn't stop the send.
-- **Stopping without sending:** the ✕ on the hands-free row, Escape (throws away the take you're in, or cancels
-  a send that is waiting), switching chats, a microphone error, turning Hands-free mode off in Settings, and
-  turning itself off after 5 minutes without speech. That last one leaves a row in the composer saying so and
-  that your message is still there, not sent.
+- **Stopping without sending:** the ✕ on the bar, Escape (see below), switching chats, a microphone error,
+  turning Hands-free mode off in Settings, and turning itself off after 5 minutes without speech. That last one
+  leaves a row in the composer saying so and that your message is still there, not sent.
+- **Escape works in two steps** (in the hands-free composer, or with nothing focused): the first Escape throws
+  away the take you're in (what is being recorded or still transcribing, and a send that is waiting) and keeps
+  listening; the next Escape turns hands-free off without sending. With no take to throw away, the first Escape
+  turns it off. Text already in the composer stays. While a reply is being read out, Escape only stops it. The bar
+  says what Escape will do: *Esc cancels this take*, *Esc again exits hands-free* or *Esc exits hands-free*.
 - **Switching chats** stops hands-free. A send that was already counting down still goes to the chat you said it
   in, never the one you switched to.
-- The composer shows one **Hands-free** row the whole time, saying what will send the message: *Listening · sends
-  when you stop* (or *· sends after a 2 s pause*), *Sending*, *Waiting for Hermes to finish, then sending*, or
-  *Speaking the reply*, with a ✕ that stops without sending. The mic shows quiet bars in your
-  accent colour at the room's level and turns red while you talk. With *Reduce motion* the bars stay still.
+- **One bar.** While hands-free is on, the normal dictation bar stays in the composer the whole time, with a
+  **Hands-free** pill and an accent edge. It doesn't disappear between takes: it only changes state. While you
+  talk, its edge and waveform turn red and it shows your words as you say them (on one line, newest words in view)
+  and the timer. Between takes it shows what will send the message: *Listening · sends when you stop* (or *·
+  sends after a 2 s pause*), *Sending*, *Waiting for Hermes to finish, then sending*, or *Speaking the reply*. A
+  take still being transcribed shows the usual thin progress line along the bottom. On the right: how to stop
+  (your key and "stop listening"), what Escape does (hidden in a narrow composer; it's in the bar's tooltip),
+  and one ✕ that stops without sending. The composer mic shows quiet bars in your accent colour at the room's
+  level and turns red while you talk. With *Reduce motion* the bars stay still.
+- **Each composer shows only its own.** With two composers on screen (a tile beside the main chat, the Portal
+  composer), a take recording or still transcribing in one never shows in the other, and only the composer that
+  is recording shows a red mic.
 - **Spoken replies** (Settings → Sound, off by default) read Hermes's answer aloud with your Mac's own voice
   (macOS `say`; nothing to download), up to **2 sentences** by default (or 1 paragraph, or everything). It stops the
   moment you talk or press any key.

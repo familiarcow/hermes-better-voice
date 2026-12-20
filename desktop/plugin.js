@@ -1230,6 +1230,61 @@ export function hfStatus({ speaking = false, waiting = false, sending = false, r
 // The row left behind when hands-free turned itself off after a silence (its text was not sent)
 export const hfIdleNote = (min, unsent) =>
   `Hands-free turned off after ${min} min of silence${unsent ? '. Your message is still in the composer, not sent' : ''}`
+// What one composer's voice bar shows (VoiceBar renders exactly this). Everything is keyed by the composer target
+// and the chat: S.recording, hands-free and the countdowns are window-wide, so another composer's (or chat's) take,
+// recording or still transcribing, never shows here.
+//   rows: push-to-talk / plain takes, one row each (unchanged)
+//   hf:   while hands-free runs in THIS composer and chat: the one bar, every take of that chat folded into it
+//         (live: the take being recorded; working: takes still transcribing; shown: whose words the bar shows),
+//         with its state text and what Escape will do. rows is then empty: one bar, one mic, one ✕.
+// hf: { on, target, chat, escArmed, speaking }; countdowns: [{ target, addr, stored, hf, waiting }];
+// pendingSend: a queued or counting-down send for this composer's chat (Escape cancels it first)
+export function barModel({ target, takes = [], recording = null, chat = null, hf = null, countdowns = [], pendingSend = false, busy = false, prefs = null } = {}) {
+  if (!target) return { rows: [], hf: null }
+  const pending = takes
+    .filter(t => t.target === target && !t.detached && (t.state === 'recording' || t.state === 'processing'))
+    .sort((x, y) => x.seq - y.seq)
+  const here = !!hf?.on && target === hf.target && sameChat(hf.chat, chat)
+  if (!here) return { rows: pending, hf: null }
+  const mine = pending.filter(t => sameChat(t, hf.chat)) // another chat's take here is detached on the next check
+  const live = mine.find(t => t === recording) || null
+  const working = mine.filter(t => t.state === 'processing')
+  const cd = countdowns.find(c => c.hf && c.target === target && sameChat(c, chat))
+  const status = hfStatus({ speaking: !!hf.speaking, waiting: !!cd?.waiting, sending: !!cd, recording: !!live, busy }, prefs)
+  const hasTake = !!live || working.length > 0 || !!pendingSend
+  const esc = hf.escArmed ? 'Esc again exits hands-free' : hasTake ? 'Esc cancels this take' : 'Esc exits hands-free'
+  const ht = prefs?.hfTrigger
+  const stopBy = [ht ? triggerLabel(ht) : '', prefs?.hfCommands && prefs?.hfStopPhrase ? `“${prefs.hfStopPhrase}”` : ''].filter(Boolean).join(' or ')
+  const stop = stopBy ? `${stopBy} ${prefs?.hfPauseSend ? 'stops' : 'stops and sends'}` : ''
+  return {
+    rows: [],
+    hf: {
+      live,
+      working,
+      shown: live || working[working.length - 1] || null,
+      status,
+      hasTake,
+      esc,
+      hint: [stop, esc].filter(Boolean).join(' · ')
+    }
+  }
+}
+// Escape while hands-free runs in this composer (nested): a reply being read out stops first; then the current take
+// (recording, transcribing, or its queued / counting-down send) is cancelled and hands-free keeps listening; the
+// next Escape (or the first, with nothing to cancel) exits hands-free without sending. 'pass' = not ours.
+export function hfEscape({ here = false, armed = false, hasTake = false, speaking = false } = {}) {
+  if (!here) return 'pass'
+  if (speaking) return 'hush'
+  return armed || !hasTake ? 'exit' : 'cancel'
+}
+// The composer mic's state, per composer (data-lw-st): only the composer that owns the recording / transcribing
+// take / hands-free session shows it, so two composers never both show a recording mic.
+export function composerLw(target, { recording = null, takes = [], hf = null } = {}) {
+  if (recording && recording.target === target) return 'recording'
+  if (takes.some(t => t.target === target && t.state === 'processing')) return 'busy'
+  if (hf?.on && hf.target === target) return 'hf'
+  return null
+}
 // The echo guard: a take that only repeats what was just spoken (the speaker leaking into the mic) is dropped.
 export function isEcho(take, spoken) {
   const a = phraseWords(take).join(' ')
@@ -1332,7 +1387,9 @@ export default {
       lastTake: null, // { text, addr, stored, target }: the last hands-free take that landed ("scratch that" alone removes it)
       timer: 0,
       speech: null, // { src, text, at }: a reply being spoken
-      spoken: null // { text, at }: the last reply spoken (echo guard)
+      spoken: null, // { text, at }: the last reply spoken (echo guard)
+      escArmed: false, // Escape just cancelled a take: the next Escape exits hands-free (hfEscape)
+      hush: false // ...and the rest of the sentence being said then does not start a new take (until a pause)
     }
     const dbl = createDoubleTap(350)
 
@@ -1342,17 +1399,19 @@ export default {
     style.textContent = `
       /* Motion tokens (see MOTION_TOKENS): every duration/easing below is one of these. */
       ${motionCss()}
-      html[data-lw="recording"] button[data-lw-mic]{color:#ef4444 !important;box-shadow:none !important}
+      [data-lw-st="recording"] button[data-lw-mic]{color:#ef4444 !important;box-shadow:none !important}
       /* transcribing: the mic eases from recording red to the accent, then back to its normal colour when done */
-      html[data-lw="busy"] button[data-lw-mic]{color:var(--ui-accent,var(--color-primary)) !important}
+      [data-lw-st="busy"] button[data-lw-mic]{color:var(--ui-accent,var(--color-primary)) !important}
       html[data-lw="recording"] [data-lw-dict]{color:#ef4444 !important}
+      /* the composer mic follows ITS composer's take / hands-free session only (data-lw-st, composerLw): with two
+         composers on screen (main + a tile) only the one recording shows it; the Voice menu row above is window-wide */
       button[data-lw-mic]{transition:color var(--lw-base) var(--lw-standard),opacity var(--lw-fast) var(--lw-standard)}
       /* Mic -> waveform morph. The mic glyph shrinks into its capsule while five bars split out of the same
          spot and spread into a waveform; each bar pair follows its own frequency band of your voice
          (centre = lows, inner = mids, outer = highs: sibilants flick the outer bars). Stop reverses it.
          Bar heights glide between meter readings (a short transition re-targeted every frame), never step. */
       button[data-lw-mic] svg{transform-origin:50% 33%;transition:scale var(--lw-slow) var(--lw-enter),opacity var(--lw-fast) var(--lw-standard)}
-      html[data-lw="recording"] button[data-lw-mic] svg{scale:.25;opacity:0}
+      [data-lw-st="recording"] button[data-lw-mic] svg{scale:.25;opacity:0}
       .lw-wave{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;gap:var(--lw-gap);pointer-events:none;--lw-bw:2px;--lw-gap:2px;--lw-bh:15px}
       .lw-wave>i{display:block;flex:none;width:var(--lw-bw);height:calc(var(--lw-bh) * .55);border-radius:9999px;background:currentColor;
         --lw-in:calc((2 - var(--k)) * (var(--lw-bw) + var(--lw-gap)));
@@ -1363,7 +1422,7 @@ export default {
       .lw-wave>i:nth-child(3){--k:2;--lw-v:var(--lw-b0,0)}
       .lw-wave>i:nth-child(4){--k:3;--lw-v:var(--lw-b1,0)}
       .lw-wave>i:nth-child(5){--k:4;--lw-v:var(--lw-b2,0)}
-      html[data-lw="recording"] button[data-lw-mic] .lw-wave>i,.lw-ic .lw-wave>i{translate:0 0;opacity:1;height:calc(var(--lw-bw) + (var(--lw-bh) - var(--lw-bw)) * var(--lw-v))}
+      [data-lw-st="recording"] button[data-lw-mic] .lw-wave>i,.lw-ic .lw-wave>i{translate:0 0;opacity:1;height:calc(var(--lw-bw) + (var(--lw-bh) - var(--lw-bw)) * var(--lw-v))}
       /* the bar's own icon mounts already recording, so it plays the same morph once on mount; when the take moves
          to transcribing (.lw-busy) it eases red -> accent and cross-fades back: bars fold in, the mic glyph returns */
       .lw-ic{position:relative;color:#ef4444;background:rgba(239,68,68,.14);transition:color var(--lw-base) var(--lw-standard),background-color var(--lw-base) var(--lw-standard)}
@@ -1390,11 +1449,21 @@ export default {
       html[data-lw-hide-voice] span:has(> button[aria-label="${PORTAL_VOICE_LABEL}"]){display:none !important}
       html[data-lw-hide-voice] button[aria-label="${PORTAL_VOICE_LABEL}"]{display:none !important}
       /* hands-free on, between takes: the mic shows its bars in the accent at the room's level; red while you talk */
-      html[data-lw="hf"] button[data-lw-mic]{color:var(--ui-accent,var(--color-primary)) !important}
-      html[data-lw="hf"] button[data-lw-mic] svg{scale:.25;opacity:0}
-      html[data-lw="hf"] button[data-lw-mic] .lw-wave>i{translate:0 0;opacity:1;height:calc(var(--lw-bw) + (var(--lw-bh) - var(--lw-bw)) * var(--lw-v))}
+      [data-lw-st="hf"] button[data-lw-mic]{color:var(--ui-accent,var(--color-primary)) !important}
+      [data-lw-st="hf"] button[data-lw-mic] svg{scale:.25;opacity:0}
+      [data-lw-st="hf"] button[data-lw-mic] .lw-wave>i{translate:0 0;opacity:1;height:calc(var(--lw-bw) + (var(--lw-bh) - var(--lw-bw)) * var(--lw-v))}
       .lw-ic.lw-hf{color:var(--ui-accent,var(--color-primary));background:color-mix(in srgb,var(--ui-accent,var(--color-primary)) 14%,transparent)}
       .lw-ic.lw-hf.lw-hot{color:#ef4444;background:rgba(239,68,68,.14)}
+      /* hands-free: the dictation bar itself, with an accent edge (recording red while it hears you) and a
+         "Hands-free" pill. Its text is one line that keeps the newest words in view (RTL overflow, LTR text), so it
+         never grows and shrinks between takes. */
+      .lw-hfbar{box-shadow:inset 2px 0 0 var(--ui-accent,var(--color-primary)),inset 0 1px 0 rgba(255,255,255,.35);transition:box-shadow var(--lw-base) var(--lw-standard)}
+      .lw-hfbar.lw-hot{box-shadow:inset 2px 0 0 #ef4444,inset 0 1px 0 rgba(255,255,255,.35)}
+      .lw-hftxt{display:block;overflow:hidden;white-space:nowrap;direction:rtl;text-align:left;transition:color var(--lw-base) var(--lw-standard)}
+      .lw-hftxt>span{direction:ltr;unicode-bidi:isolate}
+      .lw-hfhint{white-space:nowrap}
+      @container (max-width:30rem){.lw-hfhint{display:none}}
+      .lw-sr{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
       .lw-rows{container-type:inline-size}
       .lw-meta{display:flex;align-items:flex-start;gap:.5rem;flex-shrink:0;margin-left:auto}
       .lw-txt{transition:color var(--lw-base) var(--lw-standard)}
@@ -1471,11 +1540,11 @@ export default {
       html[data-lw-anim="off"] .lw-ic svg{animation:none;opacity:0}
       html[data-lw-anim="off"] .lw-ic.lw-busy svg{opacity:1}
       html[data-lw-anim="off"] .lw-ic.lw-busy .lw-wave>i{opacity:0}
-      html[data-lw-anim="off"] :is(.lw-reveal,.lw-reveal-in>*,.lw-txt,.lw-ic,button[data-lw-mic],button[data-lw-mic] svg,.lw-wave>i){transition:none}
+      html[data-lw-anim="off"] :is(.lw-reveal,.lw-reveal-in>*,.lw-txt,.lw-hftxt,.lw-hfbar,.lw-ic,button[data-lw-mic],button[data-lw-mic] svg,.lw-wave>i){transition:none}
       @media (prefers-reduced-motion:reduce){
         .lw-w,.lw-wc,.lw-wc::before,.lw-rw,.lw-prog,.lw-reveal-in{animation:none}
         .lw-done .lw-prog{transition:none}
-        .lw-reveal,.lw-reveal-in>*,.lw-txt{transition:none}
+        .lw-reveal,.lw-reveal-in>*,.lw-txt,.lw-hftxt,.lw-hfbar{transition:none}
       }
       html[data-lw-anim="off"] .lw-reveal.lw-open>.lw-reveal-in{overflow:visible}
       @media (prefers-reduced-motion:reduce){.lw-reveal.lw-open>.lw-reveal-in{overflow:visible}}
@@ -1497,6 +1566,11 @@ export default {
     const animOn = () => P().animations && !reducedMotion()
     // <html data-lw>: 'recording' (red mic) | 'busy' (a take is transcribing: accent mic) | absent
     const syncLw = () => {
+      // per composer: only the one that owns the take / hands-free session shows a live mic (composerLw)
+      for (const el of document.querySelectorAll(COMPOSER)) {
+        const st = composerLw(el.dataset.composerTarget, { recording: S.recording, takes: S.takes, hf })
+        if ((el.dataset.lwSt || null) !== st) st ? (el.dataset.lwSt = st) : delete el.dataset.lwSt
+      }
       if (S.recording) return
       if (S.takes.some(t => t.state === 'processing')) root.dataset.lw = 'busy'
       else if (hf.on) root.dataset.lw = 'hf'
@@ -1561,7 +1635,10 @@ export default {
       }
     }
     tagMics()
-    ctx.setInterval(tagMics, 400)
+    ctx.setInterval(() => {
+      tagMics()
+      syncLw() // a composer that just mounted (a tile opened) picks up its own mic state
+    }, 400)
 
     // ── beeps ──
     let beepCtx = null
@@ -2821,15 +2898,42 @@ export default {
         hold = null
       }
     }
+    // Escape while hands-free runs in this composer (hfEscape): #1 cancels the current take and keeps listening,
+    // #2 (or #1 with nothing to cancel) exits hands-free without sending. Before, Escape only reached the take
+    // discard below: with no take it did nothing, and hands-free never stopped. Returns true if it was ours.
+    const hfEsc = target => {
+      if (!hf.on || capturing || target !== hf.target || !sameChat(hf.chat, chatNow())) return false
+      const key = sendKey(target, focusedSid())
+      const hasTake =
+        queues.has(key) || countdowns.has(key) || !!(starting && !S.recording) || S.takes.some(t => t.target === target && (t.state === 'recording' || t.state === 'processing'))
+      const step = hfEscape({ here: true, armed: hf.escArmed, hasTake, speaking: !!hf.speech })
+      if (step === 'hush') stopSpeaking() // a reply being read out stops first (as any key does)
+      else if (step === 'cancel') {
+        unqueue(key)
+        cancelCountdown(key) // its text stays in the composer, unsent
+        discardTakes(target)
+        hf.escArmed = true
+        hf.hush = true // the rest of the sentence being said does not start a new take
+        notify()
+      } else {
+        discardTakes(target) // Escape never inserts: a take started since the first Escape goes too
+        hfStop('esc') // what is already in the composer stays there, unsent
+      }
+      return true
+    }
     const onSendKeys = e => {
       if (e.key !== 'Enter' && e.key !== 'Escape') return
       if (e.isComposing || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return
       const el = e.target
+      // hands-free is hands-free: Escape with nothing focused (the page itself) reaches it too; inside a dialog, a
+      // field or another composer it is left alone (Hermes's own Escape is never swallowed there)
+      if (e.key === 'Escape' && hf.on && (el === document.body || el === document.documentElement) && hfEsc(hf.target)) return consume(e)
       if (!(el instanceof HTMLElement) || !el.isContentEditable || !el.closest(COMPOSER)) return
       const target = targetOf(el)
       const addr = focusedSid()
       const key = sendKey(target, addr)
       if (e.key === 'Escape') {
+        if (hfEsc(target)) return consume(e)
         if (queues.has(key)) {
           consume(e)
           unqueue(key)
@@ -3401,6 +3505,10 @@ export default {
         return
       }
       if (t || starting) return // a push-to-talk take is recording (or one is starting)
+      if (hf.hush) {
+        if (hf.vad.silMs() < HF.endMs) return // Escape cancelled a take mid-sentence: wait for a pause first
+        hf.hush = false
+      }
       if (speaking && Date.now() - hf.speech.at < HF.speakGraceMs) return
       if (hf.vad.onset()) hfBegin() // talking over a spoken reply stops it (startTake)
     }
@@ -3509,6 +3617,8 @@ export default {
       hf.sentAt = 0
       hf.sentFromDraft = false
       hf.lastTake = null
+      hf.escArmed = false
+      hf.hush = false
       hf.vad = createVad({ warmup: 25 }) // 500 ms
       dbl.reset()
       notify()
@@ -3540,13 +3650,16 @@ export default {
     }
     let hfNote = null // { text, chat, target }: the row left after an idle auto-off (cleared on start, ✕ or leaving)
     // why: how it stopped (hfStopSends lists the ones that send): 'key' | 'mic' | 'space' | 'command' | 'menu' |
-    // 'phrase' | 'cancel' (the ✕) | 'idle' | 'sent' | 'lost' (mic gone) | 'settings' | 'switch' | 'off' (unload)
+    // 'phrase' | 'cancel' (the ✕) | 'esc' (Escape, nested: hfEsc) | 'idle' | 'sent' | 'lost' (mic gone) | 'settings' |
+    // 'switch' | 'off' (unload)
     const hfStop = why => {
       if (!hf.on) return
       const ended = hf.session
       const send = hfStopSends(why, P())
       hf.on = false
       hf.session++
+      hf.escArmed = false
+      hf.hush = false
       clearInterval(hf.timer)
       hf.timer = 0
       stopSpeaking()
@@ -4120,8 +4233,21 @@ export default {
         setTarget(ref.current?.closest?.(COMPOSER)?.dataset?.composerTarget ?? null)
         return () => subs.delete(set)
       }, [])
-      const rows = target ? S.takes.filter(t => t.target === target && !t.detached && (t.state === 'recording' || t.state === 'processing')).sort((x, y) => x.seq - y.seq) : []
-      const hasRec = rows.some(t => t.state === 'recording')
+      const focusedChat = chatNow()
+      // one bar per composer, for ITS takes only; with hands-free on here, every take of its chat folds into one bar
+      const model = barModel({
+        target,
+        takes: S.takes,
+        recording: S.recording,
+        chat: focusedChat,
+        hf: { on: hf.on, target: hf.target, chat: hf.chat, escArmed: hf.escArmed, speaking: !!hf.speech },
+        countdowns: [...countdowns.values()],
+        pendingSend: !!target && (queues.has(sendKey(target, focusedChat.addr)) || countdowns.has(sendKey(target, focusedChat.addr))),
+        busy: busyFor(hf.chat.addr),
+        prefs: P()
+      })
+      const rows = model.rows
+      const hasRec = rows.some(t => t.state === 'recording') || !!model.hf
       useEffect(() => {
         if (hasRec) levelStale = true // a .lw-ic icon just mounted: the meter picks it up on its next frame
       }, [hasRec])
@@ -4199,7 +4325,8 @@ export default {
       // rows that left since the last render stay ~150 ms as a fading copy (same element, so nothing remounts)
       const now = new Set(rowEls.map(r => r.id))
       for (const [id, r] of shown.current) {
-        if (now.has(id) || gone.current.has(id) || !animOn()) continue
+        // hands-free just took over this composer (a mic tap adopted the take): its one bar replaces the row at once
+        if (now.has(id) || gone.current.has(id) || !animOn() || model.hf) continue
         // a take that finished keeps its bar full while fading (the copy's props hold an older fill)
         const st = S.takes.find(x => x.id === id)?.state
         const done = st === 'ready' || st === 'inserting' || st === 'inserted'
@@ -4214,6 +4341,7 @@ export default {
         }, motionMs('fast') + 40)
       }
       for (const id of now) gone.current.delete(id)
+      if (model.hf) gone.current.clear()
       shown.current = new Map(rowEls.map(r => [r.id, r]))
       const allRows = [...rowEls, ...gone.current.values()].sort((a, b) => a.seq - b.seq)
       const bar = allRows.length
@@ -4222,7 +4350,6 @@ export default {
             children: allRows.map(r => r.el)
           })
         : null
-      const focusedChat = chatNow()
       const sendRows = target
         ? [...countdowns.values()].filter(cd => cd.target === target && sameChat(cd, focusedChat)).map(cd => {
             // the first step is taken at once (left = len - dt), then one every dt seconds: fill over exactly len
@@ -4384,53 +4511,87 @@ export default {
               ]
             })
           : null
-      // hands-free: one always-visible state row in its composer (listening / sending / waiting / speaking) with a ✕
-      let hfRow = null
-      if (target && hf.on && target === hf.target && sameChat(hf.chat, focusedChat)) {
-        const rec = !!(S.recording && S.recording.hf)
-        const cd = [...countdowns.values()].find(c => c.hf && c.target === target && sameChat(c, focusedChat))
-        const st = hfStatus({ speaking: !!hf.speech, waiting: !!cd?.waiting, sending: !!cd, recording: rec, busy: busyFor(focusedChat.addr) }, P())
-        const ht = P().hfTrigger
-        const stopHint = [ht ? triggerLabel(ht) : '', P().hfCommands && P().hfStopPhrase ? `“${P().hfStopPhrase}”` : '']
-          .filter(Boolean)
-          .join(' or ')
-        hfRow = jsxs('div', {
+      // hands-free: THE dictation bar of its composer, in every state (hearing you, listening between takes,
+      // transcribing, sending, waiting for Hermes, speaking). Same row, same place, same key: it stays mounted across
+      // takes and only its state changes. One mic/wave, a "Hands-free" pill, the live words (else the state), the
+      // timer while it hears you, what Escape does, and one ✕ (stop hands-free without sending).
+      let hfBar = null
+      if (model.hf) {
+        const h = model.hf
+        const live = h.live
+        const work = h.working[h.working.length - 1] || null
+        const sh = h.shown
+        const words = preview && sh && (sh.partial || sh.confirmed) ? previewSpans(sh) : null
+        const queued = [...queues.values()].some(q => q.target === target && sameChat(q.carrier, hf.chat))
+        hfBar = jsx('div', {
           key: 'hf',
-          role: 'status',
-          'aria-live': 'polite',
-          'aria-label': `Hands-free: ${st.text}`,
-          className: 'lw-row lw-rw mr-10 mb-2 flex items-center gap-2 rounded-xl border border-border/55 bg-muted/55 px-3 py-1.5 text-xs text-muted-foreground',
-          children: [
-            jsx('div', {
-              key: 'i',
-              className: 'lw-ic lw-hf flex size-5 shrink-0 items-center justify-center rounded-full' + (rec ? ' lw-hot' : ''),
-              children: [jsx(MicIcon, {}, 'mic'), jsx(WaveIcon, {}, 'wave')]
-            }),
-            jsxs('span', {
-              key: 't',
-              className: 'min-w-0 flex-1 truncate',
-              children: [jsx('span', { key: 'a', className: 'lw-acc font-medium', children: 'Hands-free' }, 'a'), ` · ${st.text}`]
-            }),
-            stopHint
-              ? jsx('span', { key: 'h', className: 'shrink-0 text-[0.6875rem] text-muted-foreground/70', children: `${stopHint} ${P().hfPauseSend ? 'stops' : 'stops and sends'}` })
-              : null,
-            jsx('button', {
-              key: 'c',
-              type: 'button',
-              'aria-label': 'Stop hands-free',
-              title: 'Stop hands-free without sending (the text stays in the composer)',
-              className: 'pointer-events-auto -mr-1 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground hover:bg-foreground/10 hover:text-foreground',
-              style: { pointerEvents: 'auto' },
-              onPointerDown: e => e.stopPropagation(),
-              onMouseDown: e => e.stopPropagation(),
-              onClick: e => {
-                e.preventDefault()
-                e.stopPropagation()
-                hfStop('cancel') // the ✕: stop without sending
-              },
-              children: jsx(XIcon, {})
+          className: 'lw-rows flex flex-col gap-2 pr-10 pb-1.5',
+          children: jsx('div', {
+            className: 'lw-rw',
+            children: jsxs('div', {
+              'data-lw-hfbar': h.status.id,
+              title: `Hands-free · ${h.hint ? h.hint + ' · ' : ''}✕ stops without sending`,
+              className:
+                'lw-row lw-hfbar flex items-center gap-2 rounded-xl border border-border/55 bg-muted/55 px-3 py-2 text-xs text-muted-foreground backdrop-blur-sm' +
+                (live ? ' lw-hot' : ''),
+              style: { position: 'relative', overflow: 'hidden', flexWrap: 'nowrap' },
+              children: [
+                // a take still transcribing: the usual hairline along the bottom edge
+                work
+                  ? jsx('span', {
+                      key: 'b',
+                      className: 'lw-prog lw-acc-bg' + (work.finishing ? '' : ' lw-sweep'),
+                      'data-lw-prog': work.id,
+                      'aria-hidden': 'true',
+                      style: { transform: `scaleX(${work.prog || 0})` }
+                    })
+                  : null,
+                // the state for screen readers (the live words are not read out word by word)
+                jsx('span', { key: 's', role: 'status', 'aria-live': 'polite', className: 'lw-sr', children: `Hands-free: ${h.status.text}. ${h.esc}` }),
+                // one icon through every state: accent bars at the room's level between takes, red while it hears you
+                jsx('div', {
+                  key: 'i',
+                  'aria-hidden': 'true',
+                  className: 'lw-ic lw-hf flex size-5 shrink-0 items-center justify-center rounded-full' + (live ? ' lw-hot' : ''),
+                  children: [jsx(MicIcon, {}, 'mic'), jsx(WaveIcon, {}, 'wave')]
+                }),
+                jsx('span', { key: 'p', className: 'lw-tag lw-acc shrink-0', 'aria-hidden': 'true', children: 'Hands-free' }),
+                jsx('span', {
+                  key: 'x',
+                  'aria-hidden': 'true',
+                  className: 'lw-hftxt min-w-0 flex-1 ' + (live ? 'font-medium text-foreground/85' : 'text-foreground/70'),
+                  children: jsx('span', { children: words || h.status.text })
+                }),
+                jsx('span', {
+                  key: 'm',
+                  className: 'lw-meta',
+                  style: { alignItems: 'center' },
+                  children: [
+                    queued ? jsx('span', { key: 'q', className: 'lw-tag lw-acc shrink-0', children: 'Queued send' }) : null,
+                    live ? jsx('span', { key: 't', className: 'shrink-0 font-mono text-[0.6875rem]', children: fmt((Date.now() - live.t0) / 1000) }) : null,
+                    jsx('span', { key: 'h', className: 'lw-hfhint shrink-0 text-[0.6875rem] text-muted-foreground/70', children: h.hint }),
+                    jsx('button', {
+                      key: 'c',
+                      type: 'button',
+                      'aria-label': 'Stop hands-free',
+                      title: 'Stop hands-free without sending (the text stays in the composer)',
+                      className:
+                        'pointer-events-auto -mr-1 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-muted-foreground/70 transition-colors hover:bg-foreground/10 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                      style: { pointerEvents: 'auto' },
+                      onPointerDown: e => e.stopPropagation(),
+                      onMouseDown: e => e.stopPropagation(),
+                      onClick: e => {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        hfStop('cancel') // the ✕: stop without sending
+                      },
+                      children: jsx(XIcon, {})
+                    })
+                  ]
+                })
+              ]
             })
-          ]
+          })
         })
       }
       // hands-free turned itself off after a silence: say so, and that the text was not sent (dismissible, no toast)
@@ -4463,7 +4624,7 @@ export default {
               ]
             })
           : null
-      return jsx('div', { ref, 'data-lw-bar': '', style: { display: 'contents' }, children: [offRow, hfRow, hfNoteRow, bar, ...sendRows, ...awayRows] })
+      return jsx('div', { ref, 'data-lw-bar': '', style: { display: 'contents' }, children: [offRow, hfNoteRow, hfBar || bar, ...sendRows, ...awayRows] })
     }
     ctx.register({ id: 'bar', area: 'composer.top', order: 0, render: () => jsx(VoiceBar, {}) })
 
@@ -5509,6 +5670,7 @@ export default {
       clearLevel()
       subs.delete(syncLw)
       delete root.dataset.lw
+      document.querySelectorAll('[data-lw-st]').forEach(el => el.removeAttribute('data-lw-st'))
       root.style.removeProperty('--lw-level')
       style.remove()
       document.querySelectorAll('[data-lw-mic]').forEach(b => {
