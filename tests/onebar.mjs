@@ -99,6 +99,8 @@ function makeRender(src) {
       titleOf: () => 'another chat',
       PENDING: new Set(['recording', 'processing', 'ready']),
       sendKey: (t, a) => `${t}|${a ?? ''}`,
+      takeUndo: { has: () => false, drop: () => {}, clear: () => {} }, // ⌘Z take undo (tests/undotake.mjs)
+      undoReady: () => false,
       busyFor: () => !!w.busy,
       sameChat,
       barModel,
@@ -298,6 +300,7 @@ eq('Escape exit never sends', hfStopSends('esc', P0), false)
       chatNow: () => A,
       focusedSid: () => A.addr,
       sendKey: (t, a) => `${t}|${a ?? ''}`,
+      takeUndo: { has: () => false, drop: () => {}, clear: () => {} }, // ⌘Z take undo (tests/undotake.mjs)
       queues: new Map(),
       countdowns: new Map(),
       hfEscape,

@@ -150,6 +150,7 @@ function world({ prefs = OFF, focused = A, takes = [], unsent = true, busy = fal
     chatNow: () => w.focused,
     ownerNow: () => ({ connectionId: 'local', profile: 'default' }),
     sendKey: (target, addr) => `${target}|${addr ?? ''}`,
+    takeUndo: { has: () => false, drop: () => {}, clear: () => {} }, // ⌘Z take undo (tests/undotake.mjs)
     pendingFor: (target, addr) => w.S.takes.filter(t => t.target === target && (t.addr ?? null) === (addr ?? null) && PENDING.has(t.state)),
     stopTake: why => {
       const t = w.S.recording

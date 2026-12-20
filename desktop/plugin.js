@@ -19,6 +19,8 @@
  *    talk, accurate whisper-turbo text when you stop. Finished takes are inserted into the composer IN ORDER.
  *  - × on a transcribing row (progress bar along its bottom) cancels it (keeps the live preview text if any); stuck takes auto-cancel.
  *  - Results that finished while the app was closed are offered via ⌘K → "Better Voice: restore recent dictations".
+ *  - ⌘Z (Ctrl+Z) right after a take lands removes that whole take (up to 5 back, per composer + chat, while the text
+ *    is untouched; ⇧⌘Z puts it back). Any edit, a send or a chat switch hands ⌘Z back to the editor's own undo.
  *  - Only sends a message when you press Enter during a take, or with auto-send on. Replaces hold-to-talk +
  *    voice-hud (remove those; they would conflict).
  *  - Live corrections (with stt.better_voice.transcribe_while_recording on): the accurate engine's text for each
@@ -233,6 +235,7 @@ const sanitizeHfTrigger = (t, first, second) => {
 }
 const SPEAK_MAX_IDS = ['two', 'para', 'all']
 const IS_MAC = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent || '')
+const UNDO_KEY = IS_MAC ? '⌘Z' : 'Ctrl+Z'
 const KEY_NAMES = {
   Space: 'Space',
   ControlLeft: 'Left Control',
@@ -430,6 +433,111 @@ export function insertedSpan(before, after, at) {
   while (start < end && /\s/.test(after[start])) start++
   while (end > start && /\s/.test(after[end - 1])) end--
   return end > start ? [start, end] : null
+}
+
+// ── ⌘Z (Ctrl+Z off-Mac) right after a take lands removes that whole take ──
+// Hermes's composer owns its undo stack (composer/undo-history.ts) but a plugin append (host.composer.insertText →
+// appendExternalText → paintDraft) banks no undo point, so its ⌘Z skipped the take and undid the edit before it.
+// Each landed take is kept here, per composer + chat, as the draft text before and after it; ⌘Z takes the newest
+// one off while the draft is still exactly what that take left. Anything else falls through to Hermes's own undo.
+export const TAKE_UNDO_MAX = 5
+// The same keys Hermes's composer treats as undo / redo (undo-history.ts isUndoShortcut / isRedoShortcut).
+export function undoKeyKind(e) {
+  if (!e || e.altKey || e.isComposing) return null
+  const k = String(e.key || '').toLowerCase()
+  if ((e.metaKey || e.ctrlKey) && k === 'z') return e.shiftKey ? 'redo' : 'undo'
+  if (e.ctrlKey && !e.metaKey && !e.shiftKey && k === 'y') return 'redo'
+  return null
+}
+// What one insert added: { start, added } with before === after.slice(0, start) + after.slice(start + added.length),
+// or null when the change was not one insertion (something else changed too).
+export function takeDelta(before, after) {
+  before = String(before ?? '')
+  after = String(after ?? '')
+  if (after.length <= before.length) return null
+  let p = 0
+  while (p < before.length && before[p] === after[p]) p++
+  let s = 0
+  while (s < before.length - p && before[before.length - 1 - s] === after[after.length - 1 - s]) s++
+  if (p + s !== before.length) return null
+  return { start: p, added: after.slice(p, after.length - s) }
+}
+// A landed take worth an undo entry: the draft changed by exactly this take's text (plus the separator the insert
+// added). `placed` = the exact string placeAtSelection typed. Returns the entry or null.
+export function takeEntry(before, after, text, placed = null) {
+  const d = takeDelta(before, after)
+  if (!d) return null
+  if (placed != null && d.added !== placed) {
+    // the diff takes the longest common prefix; slide the split left (same text) to where the typed string starts,
+    // so the caret goes back to the exact spot
+    const len = d.added.length
+    for (let s = d.start; s > 0 && after[s - 1] === after[s - 1 + len]; ) {
+      s--
+      if (after.slice(s, s + len) === placed) {
+        d.start = s
+        d.added = placed
+        break
+      }
+    }
+  }
+  const fits = placed != null ? d.added === placed || d.added.trim() === String(placed).trim() : d.added.trim() === String(text ?? '').trim()
+  if (!fits || !d.added.trim()) return null
+  return { before: String(before ?? ''), after: String(after ?? ''), start: d.start, added: d.added }
+}
+// What ⌘Z ('undo') or ⇧⌘Z ('redo') would make of `draft` with this entry: { text, caret } or null when the draft is
+// no longer the state the entry left (an edit, a paste, a send got there first).
+export function takeUndoPlan(e, draft, kind = 'undo') {
+  if (!e) return null
+  if (kind === 'undo') return draft === e.after ? { text: e.before, caret: e.start } : null
+  return draft === e.before ? { text: e.after, caret: e.start + e.added.length } : null
+}
+// Per-composer stacks (key = sendKey: composer target + chat). undo: oldest first, at most `max`; redo: what ⌘Z took.
+export function createTakeUndo(max = TAKE_UNDO_MAX) {
+  const undo = new Map()
+  const redo = new Map()
+  const top = (m, key) => {
+    const l = m.get(key)
+    return l && l.length ? l[l.length - 1] : null
+  }
+  const pop = (m, key) => {
+    const l = m.get(key)
+    l?.pop()
+    if (l && !l.length) m.delete(key)
+  }
+  const add = (m, key, e) => {
+    const l = m.get(key) || []
+    l.push(e)
+    if (l.length > max) l.splice(0, l.length - max)
+    m.set(key, l)
+  }
+  return {
+    push(key, e) {
+      add(undo, key, e)
+      redo.delete(key) // a new take: what was undone before it can no longer come back in place
+    },
+    top: key => top(undo, key),
+    topRedo: key => top(redo, key),
+    undone(key, e) {
+      if (top(undo, key) !== e) return
+      pop(undo, key)
+      add(redo, key, e)
+    },
+    redone(key, e) {
+      if (top(redo, key) !== e) return
+      pop(redo, key)
+      add(undo, key, e)
+    },
+    has: key => undo.has(key),
+    size: key => undo.get(key)?.length || 0,
+    drop(key) {
+      undo.delete(key)
+      redo.delete(key)
+    },
+    clear() {
+      undo.clear()
+      redo.clear()
+    }
+  }
 }
 const SEND_RETRY_MS = 10_000
 const PENDING = new Set(['recording', 'processing', 'ready', 'inserting'])
@@ -2521,6 +2629,7 @@ export default {
           if (viaButton) {
             btn = findSendButton(target, addr, stored)
             if (btn instanceof HTMLButtonElement) {
+              takeUndo.drop(key) // sent: its takes are not undoable any more
               // the button exists only with a payload (controls.tsx:97,174: empty + idle shows the voice button),
               // so this also sends "attachments only"; submitDraft reads the live editor DOM (use-composer-submit.ts:482-499)
               btn.click()
@@ -2547,6 +2656,7 @@ export default {
               ok = false
             }
             if (ok) {
+              takeUndo.drop(key)
               // submit() sends the text but leaves the draft in place (attachments too): clear the text as Enter would
               try {
                 await host.composer.setDraft(sid, '')
@@ -2660,6 +2770,7 @@ export default {
           }
           countdowns.delete(key)
           hfUnsent.delete(key) // this send takes the draft as it is
+          takeUndo.drop(key)
           notify() // drop the ring row
           if (cd.hf && cd.hfSession === hf.session && hf.on && sameChat(cd, hf.chat)) hfSent(cd)
           if (act === 'away') return sendAway(cd) // its chat lost focus: send to it, never the chat on screen
@@ -2949,6 +3060,7 @@ export default {
       const pend = pendingFor(target, addr)
       if (!pend.length) {
         cancelCountdown(key) // the user is sending by hand: the auto-send countdown is moot
+        takeUndo.drop(key) // and what it sends is no longer a take ⌘Z can take back
         hfUnsent.delete(key)
         return
       }
@@ -3071,7 +3183,7 @@ export default {
         s.removeAllRanges()
         s.addRange(r)
         if (!document.execCommand('insertText', false, text)) return false
-        t.landAt = { start: sel.start, length: text.length }
+        t.landAt = { start: sel.start, length: text.length, text }
         t.edited = replacing
         return true
       } catch {
@@ -3138,6 +3250,157 @@ export default {
         }
       })
 
+    // ── ⌘Z / Ctrl+Z: the whole last take comes out in one step (pure parts: createTakeUndo, takeEntry) ──
+    // An entry is eligible only while the composer still shows exactly what its take left (checked on the editor's
+    // text before the key is claimed, then on the draft itself). Typing, a paste, a send, a native undo: the next ⌘Z
+    // finds a mismatch, the stack for that composer is dropped and the key reaches Hermes's own undo untouched.
+    // A chat switch or a send drops it too. Takes already sent are gone from the draft, so they never match.
+    const takeUndo = createTakeUndo()
+    const readDraft = async sid => {
+      try {
+        const d = await host.composer.getDraft(sid)
+        return typeof d === 'string' ? d : null
+      } catch {
+        return null
+      }
+    }
+    const boxText = target => {
+      try {
+        return composerBox(target)?.textContent ?? null
+      } catch {
+        return null
+      }
+    }
+    const rememberTake = async (t, sid, draft0) => {
+      const key = sendKey(t.target, t.addr)
+      const draft1 = await readDraft(sid)
+      const e = draft1 === null ? null : takeEntry(draft0, draft1, t.text, t.landAt ? t.landAt.text : null)
+      if (!e) return takeUndo.drop(key) // the draft also changed some other way: older entries no longer line up
+      Object.assign(e, { target: t.target, addr: t.addr ?? null, sid, text: t.text, hf: !!t.hf, shown: boxText(t.target), shownBefore: null })
+      takeUndo.push(key, e)
+    }
+    // ⌘Z would take a take out of this composer right now (the countdown row's hint)
+    const undoReady = key => {
+      const e = takeUndo.top(key)
+      return !!e && e.shown != null && boxText(e.target) === e.shown
+    }
+    // the caret at a plain-text offset of the draft (composerPlainText: text, <br> = newline, chips = their ref text)
+    const caretAt = (target, offset) => {
+      const box = composerBox(target)
+      if (!box) return
+      const r = document.createRange()
+      let left = offset
+      let done = false
+      const walk = n => {
+        if (done) return
+        if (n.nodeType === 3) {
+          const len = n.nodeValue.length
+          if (left <= len) {
+            r.setStart(n, left)
+            done = true
+          } else left -= len
+          return
+        }
+        if (n.nodeType !== 1) return
+        const ref = n.dataset?.refText
+        if (ref || n.tagName === 'BR') {
+          if (left <= 0) {
+            r.setStartBefore(n)
+            done = true
+          } else left -= ref ? ref.length : 1
+          return
+        }
+        for (const c of [...n.childNodes]) walk(c)
+        if (!done && n !== box && (n.tagName === 'DIV' || n.tagName === 'P') && (n.textContent || '')) left -= 1
+      }
+      walk(box)
+      if (!done) {
+        r.selectNodeContents(box)
+        r.collapse(false)
+      } else r.collapse(true)
+      const s = window.getSelection()
+      s.removeAllRanges()
+      s.addRange(r)
+    }
+    const replayed = new WeakSet() // ⌘Z events handed back to the editor for its own undo
+    // the editor's own undo/redo after all (its keydown handler owns ⌘Z: composer/index.tsx isUndoShortcut)
+    const replayUndo = (el, kind) => {
+      if (disposed || !el?.isConnected) return
+      const ev = new KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', metaKey: IS_MAC, ctrlKey: !IS_MAC, shiftKey: kind === 'redo', bubbles: true, cancelable: true })
+      replayed.add(ev)
+      el.dispatchEvent(ev)
+    }
+    let undoChain = Promise.resolve()
+    let undoBusy = 0
+    const runTakeUndo = async (key, kind, el) => {
+      const e = kind === 'undo' ? takeUndo.top(key) : takeUndo.topRedo(key)
+      const draft = e ? await readDraft(e.sid) : null
+      const plan = e && draft !== null ? takeUndoPlan(e, draft, kind) : null
+      const ok = !!plan && !disposed && sendKey(e.target, focusedSid()) === key && (await host.composer.setDraft(e.sid, plan.text).catch(() => false))
+      if (!ok) {
+        takeUndo.drop(key)
+        return replayUndo(el, kind)
+      }
+      if (kind === 'undo') {
+        takeUndo.undone(key, e)
+        cancelCountdown(key) // it was counting down to send this take: nothing goes
+        if (hf.lastTake && hf.lastTake.text === e.text && (hf.lastTake.addr ?? null) === e.addr) hf.lastTake = null // "scratch that" must not reach further back
+        if (!plan.text.trim()) hfUnsent.delete(key)
+      } else takeUndo.redone(key, e)
+      await new Promise(res => requestAnimationFrame(res)) // the composer focuses itself after a repaint: caret after that
+      if (disposed) return
+      caretAt(e.target, plan.caret)
+      if (kind === 'undo') e.shownBefore = boxText(e.target)
+      else e.shown = boxText(e.target)
+    }
+    // kind 'undo' | 'redo', el: the focused composer editor. true = it is a take's to handle (the caller eats the event)
+    const claimTakeUndo = (kind, el) => {
+      const target = targetOf(el)
+      const key = sendKey(target, focusedSid())
+      const e = kind === 'undo' ? takeUndo.top(key) : takeUndo.topRedo(key)
+      if (!e) return false
+      if (!undoBusy) {
+        // before claiming the key: the editor must show exactly what this entry left (the draft is checked again)
+        const want = kind === 'undo' ? e.shown : e.shownBefore
+        if (want == null || boxText(target) !== want) {
+          takeUndo.drop(key)
+          return false
+        }
+      }
+      // one at a time; a press while one runs is checked on the draft when its turn comes (replayed if not ours)
+      undoBusy++
+      undoChain = undoChain
+        .then(() => runTakeUndo(key, kind, el))
+        .catch(() => {})
+        .finally(() => undoBusy--)
+      return true
+    }
+    let undoKeyAt = 0
+    const onUndoKeys = e => {
+      if (replayed.has(e)) return
+      const kind = undoKeyKind(e)
+      if (!kind) return
+      undoKeyAt = 0
+      const el = e.target
+      if (!(el instanceof HTMLElement) || !el.isContentEditable || !el.closest(COMPOSER)) return
+      if (!claimTakeUndo(kind, el)) return
+      consume(e)
+      undoKeyAt = Date.now()
+    }
+    // Electron's Edit menu (role 'undo') can take ⌘Z before the page sees a keydown: it arrives as beforeinput
+    // historyUndo / historyRedo (Hermes claims it the same way, use-composer-undo.ts). Window capture runs first.
+    const onUndoInput = e => {
+      const it = e.inputType
+      if (it !== 'historyUndo' && it !== 'historyRedo') return
+      const el = document.activeElement
+      if (!(el instanceof HTMLElement) || !el.isContentEditable || !el.closest(COMPOSER)) return
+      const ours = (undoKeyAt && Date.now() - undoKeyAt < 300) || claimTakeUndo(it === 'historyUndo' ? 'undo' : 'redo', el)
+      undoKeyAt = 0
+      if (!ours) return
+      e.preventDefault()
+      e.stopImmediatePropagation()
+    }
+
     // ── ordered insertion ──
     let draining = false
     let drainTimer = 0
@@ -3150,6 +3413,10 @@ export default {
         before = null
       }
       t.landAt = null
+      // the draft before the insert, for ⌘Z (one whole take off); a detached take (other chat) gets no undo entry
+      const undoSid = t.detached ? null : sidOf(t.addr)
+      let draft0 = null
+      if (undoSid !== null) draft0 = await readDraft(undoSid)
       try {
         // a detached take is addressed to its own chat only (null would mean "whichever composer is active")
         const to = t.detached ? sidOf(t.addr) : t.addr
@@ -3158,6 +3425,7 @@ export default {
         ok = false
       }
       if (ok && before !== null) land(t.target, before, t.landAt)
+      if (ok && typeof draft0 === 'string') await rememberTake(t, undoSid, draft0)
       if (ok) {
         t.state = 'inserted'
         t.outcome = 'inserted'
@@ -3384,6 +3652,7 @@ export default {
       hfCheckChat(now)
       if (moved) {
         disarmHold()
+        takeUndo.clear() // ⌘Z never reaches into the chat that was left (nor back into it on return)
         if (starting && !S.recording) discardWanted = true // the mic is still opening for the old chat
       }
       let changed = false
@@ -4085,6 +4354,8 @@ export default {
     }
 
     const opts = { capture: true }
+    ctx.addEventListener(window, 'keydown', onUndoKeys, opts) // ⌘Z / Ctrl+Z right after a take: that whole take
+    ctx.addEventListener(window, 'beforeinput', onUndoInput, opts)
     ctx.addEventListener(window, 'keydown', onSendKeys, opts) // before onKeyDown; they handle disjoint keys
     ctx.addEventListener(window, 'input', onComposerInput, opts)
     ctx.addEventListener(window, 'keydown', onKeyDown, opts)
@@ -4368,7 +4639,12 @@ export default {
               children: [
                 jsx('span', { key: 'p', className: 'lw-prog lw-acc-bg', 'aria-hidden': 'true', style: { transform: `scaleX(${fill})` } }),
                 jsx('span', { key: 't', className: 'min-w-0 flex-1 font-medium text-foreground/85', children: cd.waiting ? 'Sends when Hermes finishes replying' : cd.hf ? 'Sending' : 'Auto-sending' }),
-                jsx('span', { key: 'h', className: 'shrink-0 text-[0.6875rem] text-muted-foreground/70', children: cd.hf && hf.on && cd.hfSession === hf.session ? 'keep talking to add to it' : 'record again to keep going' }),
+                jsx('span', {
+                  key: 'h',
+                  className: 'shrink-0 text-[0.6875rem] text-muted-foreground/70',
+                  // the take that is counting down can be taken back in one step (no new chrome: this row's own hint)
+                  children: (cd.hf && hf.on && cd.hfSession === hf.session ? 'keep talking to add to it' : 'record again to keep going') + (undoReady(cd.key) ? ` · ${UNDO_KEY} undoes it` : '')
+                }),
                 jsx('button', {
                   key: 'c',
                   type: 'button',
@@ -5635,6 +5911,7 @@ export default {
 
     ctx.onDispose(() => {
       disposed = true
+      takeUndo.clear()
       try {
         hfStop('off')
       } catch {
