@@ -3487,6 +3487,7 @@ export default {
       if (!hf.on || S.recording || starting || !S.healthy) return
       if (!sameChat(hf.chat, chatNow())) return // checkChat stops it
       if (tileGone({ target: hf.target })) hf.target = focusedTarget() // its tile closed; the chat is still on screen
+      hf.escArmed = false // a new take: Escape cancels this one first, the one after exits hands-free
       startTake(hf.target, false, { hf: true })
     }
     // every mic block while hands-free is on

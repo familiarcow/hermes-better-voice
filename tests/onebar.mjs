@@ -373,6 +373,7 @@ eq('Escape exit never sends', hfStopSends('esc', P0), false)
     eq('Escape in another composer: hands-free (in main) is left alone, nothing swallowed', [w.log.filter(x => !x.startsWith('discard:tile:sB')), w.hf.on, w.consumed], [[], true, 0])
   }
 }
+has('a new hands-free take disarms Escape (Esc cancels the new take first)', /hf\.escArmed = false[^\n]*\n\s*startTake\(hf\.target, false, \{ hf: true \}\)/)
 has('hush: after Escape, a new take waits for a pause', /if \(hf\.hush\) \{\s*if \(hf\.vad\.silMs\(\) < HF\.endMs\) return/)
 has('start and stop reset the Escape state', /hf\.escArmed = false\s*hf\.hush = false\s*hf\.vad = createVad/)
 eq('wiring: the old separate hands-free row is gone', /\bhfRow\b/.test(orig), false)
