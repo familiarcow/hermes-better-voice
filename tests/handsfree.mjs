@@ -1,6 +1,6 @@
 // Hands-free mode (desktop/plugin.js): the VAD (checked frame by frame against the gateway's own Segmenter in
 // engine.py), voice commands (on their own only, fuzzy, removed from the text), end-of-take timing, the double-tap
-// detector, spoken-reply text, the status row, the new prefs, plus a wiring lint for each of Tyler's decisions.
+// detector, spoken-reply text, the hands-free bar, the new prefs, plus a wiring lint for each of Tyler's decisions.
 // Usage: node tests/handsfree.mjs        (uses python3 for the Segmenter cross-check; skipped if missing)
 import { readFileSync, writeFileSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -277,7 +277,8 @@ has('an open hands-free mic keeps the engines loaded', /now - hf\.warmAt > 60_00
 has('the mic stays open while hands-free is on', /if \(hf\.on\) return \/\/ an open hands-free mic stays open/)
 has('no per-take beeps in hands-free', /if \(!opt\.hf\) beep\('start'\)/)
 has('a take with under 0.5 s of voice (and no words heard) is dropped; "send it" alone is kept', /t\.hf && why !== 'discard' && t\.hfVoicedMs < HF\.minVoicedMs && !phraseWords\(t\.partial\)\.length/)
-has('status row shows in the hands-free composer only', /target === hf\.target && sameChat\(hf\.chat, focusedChat\)/)
+has('the hands-free bar shows in the hands-free composer and chat only', /const here = !!hf\?\.on && target === hf\.target && sameChat\(hf\.chat, chat\)/)
+has('one bar: with hands-free on, the bar replaces the take rows (see tests/onebar.mjs)', /hfBar \|\| bar/)
 has('reduced motion: bars stay still between takes', /if \(!S\.recording && reducedMotion\(\)\) \{/)
 eq('no toasts beyond actionable/mic errors', (orig.match(/toast\('Hands-free[^']*'/g) || []).length, 1)
 
