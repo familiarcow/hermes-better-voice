@@ -156,7 +156,7 @@ switched in **Settings → Plugins → Better Voice → Engines** without downlo
   briefly; always off under *Reduce motion*), **Remove filler words**, and **Insert style** (`Inline` continues the
   line, `Block` puts each take in its own paragraph).
 - **Sending:** auto-send after transcribing (off by default) with its delay, and include attachments.
-- **Hermes interface:** Hermes's own voice-conversation button is hidden by default (hands-free replaces it); turn this off to show it again.
+- **Hermes interface:** **Better Voice replaces Hermes's voice controls** (on by default): Hermes's Dictate button and its dictation shortcut (⌃⇧D) are Better Voice's, the voice menu beside the mic carries Better Voice's options, and Hermes's duplicates (its voice-conversation button, "Read replies aloud") are hidden. Turn it off for all of Hermes's own voice controls.
 - **Hands-free:** **Hands-free mode** (off by default) and, under it: **Start/stop key**, **Tap the mic to start**,
   **Double-tap Space to start** (off by default), **Send after a pause** (off by default; when on, a **Pause
   length** of 0.5–30 s, 2 s to start),
@@ -264,6 +264,23 @@ Hold-to-talk keeps working as before.
 - Because hands-free replaces it, Hermes's own voice-conversation button (**Start voice conversation**, or **Talk to
   Hermes** in the redesigned composer) is now hidden by default. **Settings → Hermes interface** shows it again.
   Hermes's own voice shortcut (Ctrl+B) still opens Hermes's voice mode.
+
+## One voice button per composer
+
+With **Settings → Hermes interface → Better Voice replaces Hermes's voice controls** on (the default), each composer
+has one Better Voice button where Hermes's mic is:
+
+- **The button** (Hermes's **Dictate** button in the redesigned composer, the mic in the classic one): tap to start
+  dictating, tap again to stop; hold to talk. With hands-free on and **Mic tap starts hands-free**, a tap starts
+  hands-free instead. Enter / Space on the focused button toggles. Hermes's **dictation shortcut** (⌃⇧D, or whatever
+  you set in Settings → Keybindings) toggles Better Voice in the composer it points at. The button is red while
+  recording, accent while hands-free listens or a take is transcribing, and only in its own composer.
+- **Its menu** (the ▾ beside Dictate, the "…" when the ▾ is folded away, or the folded **Voice** menu in the HUD):
+  **Hands-free** on/off, **Spoken replies** on/off (Hermes's "Read replies aloud" row now controls this), the engine
+  status (warm / loading / unloaded) and **Better Voice settings**. Hermes's voice-conversation rows are hidden. In
+  the classic hover fan, the speaker disc is Spoken replies.
+- Hermes's **wake word** stays Hermes's: it starts Hermes's own voice conversation, not Better Voice.
+- Turning the setting off gives every one of these back to Hermes (the classic mic stays Better Voice's either way).
 
 ## Lower other audio while dictating
 
@@ -428,6 +445,7 @@ node tests/duck_client.mjs                              # lower-audio client: ho
 node tests/autosetup.mjs                                # lower-audio settings states and helper setup
 node tests/mic_worklet.mjs                              # mic capture blocks and fallback
 node tests/anim.mjs                                     # text animations and motion tokens
+node tests/dictatebtn.mjs                               # Dictate button / shortcut / voice menus (jsdom, real plugin.js)
 ```
 
 ## Licence

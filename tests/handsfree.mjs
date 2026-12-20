@@ -235,10 +235,13 @@ eq('double-tap Space off by default', sanitize({}).hfDoubleSpace, false)
 has('double-tap only with an empty composer and the setting on', /emptyBox && P\(\)\.handsFree && P\(\)\.hfDoubleSpace && dbl\.tap\(Date\.now\(\)\)/)
 
 // ── decision 6: hide Hermes's voice button by default, Portal "Talk to Hermes" too ──
-eq('hide voice button: default on', m.__DEFAULTS.hideVoiceModeButton, true)
+// (dictatebtn: the switch is now replaceVoice, "Better Voice replaces Hermes's voice controls"; it inherits the old
+// hideVoiceModeButton value)
+eq('replace voice controls: default on', m.__DEFAULTS.replaceVoice, true)
 eq('hide voice button: first run on', m.__HIDE_FIRST, true)
-eq('settings saved before hands-free: hidden once', m.__migrate({ hideVoiceModeButton: false, autoSend: true }).hideVoiceModeButton, true)
-eq('settings saved after: the choice stays', m.__migrate({ hideVoiceModeButton: false, handsFree: false }).hideVoiceModeButton, false)
+eq('settings saved before hands-free: hidden once', sanitize(m.__migrate({ hideVoiceModeButton: false, autoSend: true })).replaceVoice, true)
+eq('settings saved after: the choice stays', sanitize(m.__migrate({ hideVoiceModeButton: false, handsFree: false })).replaceVoice, false)
+eq('a saved replaceVoice wins over the old key', sanitize({ hideVoiceModeButton: false, replaceVoice: true, handsFree: false }).replaceVoice, true)
 has('Portal composer button hidden ("Talk to Hermes")', /const PORTAL_VOICE_LABEL = 'Talk to Hermes'/)
 has('CSS hides the Portal button and its wrapper', /html\[data-lw-hide-voice\] span:has\(> button\[aria-label="\$\{PORTAL_VOICE_LABEL\}"\]\)/)
 

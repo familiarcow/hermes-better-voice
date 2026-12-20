@@ -57,7 +57,11 @@ const ID = 'better-voice'
 const HIDE_VOICE_BUTTON_ON_FIRST_RUN = true
 
 const DEFAULTS = {
-  hideVoiceModeButton: true,
+  // One switch (Settings → Hermes interface): Better Voice owns the composer's voice controls (the Portal Dictate
+  // button and Hermes's dictation shortcut become Better Voice, the voice menus carry Better Voice's options, and
+  // Hermes's duplicates are hidden: its voice-conversation button, "Read replies aloud"). Off = all stock.
+  // It replaces hideVoiceModeButton (the old "Hide voice-conversation button"), whose saved value it inherits.
+  replaceVoice: true,
   autoSend: false,
   autoSendDelaySec: 3, // 0-10; 0 = immediately
   holdDelayMs: 250, // 150 | 250 | 400; with text in the composer: + 100
@@ -278,7 +282,7 @@ const sanitize = raw => {
   const delay = Number(r.autoSendDelaySec)
   const trigger = sanitizeTrigger(r.trigger)
   return {
-    hideVoiceModeButton: bool('hideVoiceModeButton', DEFAULTS.hideVoiceModeButton),
+    replaceVoice: bool('replaceVoice', bool('hideVoiceModeButton', DEFAULTS.replaceVoice)),
     autoSend: bool('autoSend', DEFAULTS.autoSend),
     autoSendDelaySec: Number.isFinite(delay) ? Math.max(0, Math.min(10, Math.round(delay))) : DEFAULTS.autoSendDelaySec,
     holdDelayMs: HOLD_CHOICES.includes(Number(r.holdDelayMs)) ? Number(r.holdDelayMs) : DEFAULTS.holdDelayMs,
@@ -573,6 +577,53 @@ const targetOf = el => el?.closest?.(COMPOSER)?.dataset?.composerTarget || 'main
 // (role menuitemcheckbox, text Voice/Stop/Transcribing dictation) is the mic there (app/chat/composer/voice-menu.tsx).
 export const isDictationItemLike = (role, text) =>
   (role === 'menuitemcheckbox' || role === 'menuitem') && MIC_RE.test(String(text || '').trim())
+// ── "Better Voice replaces Hermes's voice controls" (Settings → Hermes interface, replaceVoice) ──
+// The Portal composer's Dictate switch (composer/portal/portal-mic-button.tsx): found by its class / data-dictation
+// attribute, never its label, so every UI language matches (en "Dictate", de "Diktieren", ...).
+export const isDictateBtn = el =>
+  !!el &&
+  el.tagName === 'BUTTON' &&
+  (el.classList.contains('portal-composer-mic') || el.hasAttribute('data-dictation')) &&
+  !!el.closest?.(COMPOSER)
+// Which composer voice menu an open Radix menu is, from its trigger (aria-labelledby): 'opts' = the Portal split ▾
+// (portal-voice-options-menu.tsx), 'more' = the Portal "…" (portal-more-menu.tsx), 'fold' = the folded classic
+// "Voice" menu (voice-menu.tsx: HUD, narrow tiles; recognised by its dictation row). Else null.
+export const voiceMenuKind = (trig, menu) => {
+  if (!trig || !trig.closest?.(COMPOSER)) return null
+  if (trig.classList.contains('portal-composer-voice-toggle')) return 'opts'
+  if (trig.classList.contains('portal-composer-more')) return 'more'
+  const dict = [...(menu?.querySelectorAll?.('[role="menuitemcheckbox"]') || [])].some(it =>
+    isDictationItemLike(it.getAttribute('role'), it.textContent)
+  )
+  return dict ? 'fold' : null
+}
+// Hermes's "Read replies aloud" row in a voice menu, by position (language-independent): 'opts' / 'more' list
+// [wake word, read aloud] as their checkbox rows, 'fold' lists [dictation, read aloud, wake word].
+export const speakRowOf = (kind, menu) => {
+  const rows = [...(menu?.querySelectorAll?.('[role="menuitemcheckbox"]') || [])].filter(r => !r.hasAttribute('data-lw-row'))
+  if (kind === 'opts' || kind === 'more') return rows.length >= 2 ? rows[rows.length - 1] : null
+  if (kind === 'fold') {
+    const i = rows.findIndex(it => isDictationItemLike(it.getAttribute('role'), it.textContent))
+    return i >= 0 && rows[i + 1] ? rows[i + 1] : null
+  }
+  return null
+}
+// The engine status line in the voice menu, from the last /health reply.
+export function engineLine(h, { healthy = false, serverOff = false, busy = false } = {}) {
+  if (serverOff) return 'Better Voice is off on the Hermes server'
+  if (!healthy || !h) return 'Engine: not connected'
+  const name = h.final && h.final !== 'none' && h.final !== 'unknown' ? ` · ${h.final}` : ''
+  if (h.worker === 'warm' || h.turbo === 'loaded') return `Engine: warm${name}`
+  if (h.worker === 'dead' || busy) return `Engine: loading…${name}`
+  return `Engine: unloaded (loads on first use)${name}`
+}
+// The Dictate button's tooltip / accessible name while Better Voice owns it.
+export function dictateTip(st, { handsFree = false, micTap = true } = {}) {
+  if (st === 'hf') return 'Better Voice hands-free: tap to stop'
+  if (st === 'recording') return 'Better Voice: tap to stop'
+  if (st === 'busy') return 'Better Voice: transcribing… tap to dictate again'
+  return handsFree && micTap ? 'Better Voice: tap for hands-free, hold to talk' : 'Better Voice: tap to dictate, hold to talk'
+}
 export const isHudSearch = search => {
   try {
     return new URLSearchParams(search || '').get('win') === 'hud'
@@ -1364,8 +1415,8 @@ export default {
     }
     const firstRun = !saved || typeof saved !== 'object'
     const migrated = !firstRun && migrate(saved) !== saved
-    const prefs = atom(sanitize(firstRun ? { ...DEFAULTS, hideVoiceModeButton: HIDE_VOICE_BUTTON_ON_FIRST_RUN } : migrate(saved)))
-    if (firstRun || migrated) {
+    const prefs = atom(sanitize(firstRun ? { ...DEFAULTS, replaceVoice: HIDE_VOICE_BUTTON_ON_FIRST_RUN } : migrate(saved)))
+    if (firstRun || migrated || !('replaceVoice' in saved)) {
       try {
         ctx.storage.set('settings', prefs.get())
       } catch {
@@ -1448,6 +1499,27 @@ export default {
       html[data-lw-hide-voice] button[aria-label="${START_VOICE_LABEL}"]{display:none !important}
       html[data-lw-hide-voice] span:has(> button[aria-label="${PORTAL_VOICE_LABEL}"]){display:none !important}
       html[data-lw-hide-voice] button[aria-label="${PORTAL_VOICE_LABEL}"]{display:none !important}
+      /* the Portal "Talk to Hermes" circle by its class too, so other UI languages hide it as well */
+      html[data-lw-hide-voice] span:has(> button.portal-composer-talk){display:none !important}
+      html[data-lw-hide-voice] button.portal-composer-talk{display:none !important}
+      /* Better Voice owns the voice controls (replaceVoice): Hermes rows it replaces are hidden (data-lw-hide), a
+         rerouted Hermes row shows Better Voice's content instead of its own (data-lw-over), and rows / notes it adds
+         (data-lw-row) borrow the look of the row next to them */
+      [data-lw-hide]{display:none !important}
+      [data-lw-over]>:not(.lw-ov){display:none !important}
+      .lw-ov{display:contents}
+      [data-lw-row]{cursor:default;user-select:none;outline:none}
+      [data-lw-row][role]:hover,[data-lw-row][data-highlighted]{background:color-mix(in srgb,currentColor 8%,transparent)}
+      .lw-mtxt{display:flex;flex-direction:column;min-width:0;flex:1 1 auto}
+      .lw-mhint{font-size:.75rem;opacity:.65}
+      .lw-chk{flex:none;width:.875rem;text-align:center;font-size:.75rem;line-height:1}
+      [aria-checked="true"] .lw-chk::before{content:"✓"}
+      .lw-note{padding:.375rem .5rem;font-size:.75rem;opacity:.7;cursor:default}
+      /* the Dictate button / fan disc while Better Voice is on in that composer: pressed look */
+      [data-lw-st="recording"] button[data-lw-dictate],[data-lw-st="hf"] button[data-lw-dictate]{background:color-mix(in srgb,currentColor 12%,transparent) !important}
+      [data-lw-st="recording"] button[data-lw-vtrig]{color:#ef4444 !important}
+      :is([data-lw-st="hf"],[data-lw-st="busy"]) button[data-lw-vtrig]{color:var(--ui-accent,var(--color-primary)) !important}
+      button[data-lw-speak][aria-pressed="true"]{color:var(--ui-accent,var(--color-primary)) !important;background:color-mix(in srgb,var(--ui-accent,var(--color-primary)) 14%,transparent) !important}
       /* hands-free on, between takes: the mic shows its bars in the accent at the room's level; red while you talk */
       [data-lw-st="hf"] button[data-lw-mic]{color:var(--ui-accent,var(--color-primary)) !important}
       [data-lw-st="hf"] button[data-lw-mic] svg{scale:.25;opacity:0}
@@ -1552,7 +1624,215 @@ export default {
       @media (prefers-reduced-motion:reduce){.lw-w,.lw-w0,.lw-wc{transition:none}}
     `
     document.head.appendChild(style)
-    const applyHideVoice = () => root.toggleAttribute('data-lw-hide-voice', !!P().hideVoiceModeButton)
+    // ── Better Voice in Hermes's voice menus (replaceVoice) ──
+    // One menu per composer, Hermes's own: the Portal split ▾ (and its "…" when the ▾ is folded away), the folded
+    // classic "Voice" menu (HUD, narrow tiles). In it: Hands-free on/off and Spoken replies (Better Voice's), the
+    // engine status, "Better Voice settings". Hermes's "Read replies aloud" row is rerouted to Spoken replies (same
+    // row, Better Voice's content); its voice-conversation rows are hidden; the wake word stays (Hermes's feature).
+    // The classic fan's speaker disc is rerouted the same way. Rows we add are plain DOM inside Radix's menu: mouse
+    // only (arrow keys move over Hermes's own rows; the rerouted row is one of those).
+    let lastHealth = null // the last /health reply: the engine status line
+    let healthAskedAt = 0
+    const mk = (tag, cls, text) => {
+      const n = document.createElement(tag)
+      if (cls) n.className = cls
+      if (text != null) n.textContent = text
+      return n
+    }
+    // paint a row (ours, or a Hermes row we took over): Portal rows = Hermes's switch + label (+ hint); classic rows
+    // = a check mark + label. Children we add carry .lw-ov; a taken-over row hides its own (data-lw-over).
+    const paintRow = (row, { portal, label, hint = '', checked = null, chevron = false }) => {
+      const sig = JSON.stringify([portal, label, hint, checked, chevron])
+      if (checked !== null && row.getAttribute('aria-checked') !== String(checked)) row.setAttribute('aria-checked', String(checked))
+      if (row.dataset.lwSig === sig && row.querySelector(':scope > .lw-ov')) return
+      row.dataset.lwSig = sig
+      row.querySelectorAll(':scope > .lw-ov').forEach(n => n.remove())
+      const add = n => {
+        n.classList.add('lw-ov')
+        row.appendChild(n)
+      }
+      if (checked !== null) add(portal ? mk('span', 'sw portal-composer-switch') : mk('span', 'lw-chk'))
+      const txt = mk('span', 'lw-mtxt')
+      txt.appendChild(mk('span', '', label))
+      if (hint) txt.appendChild(mk('span', portal ? 'portal-composer-voice-hint' : 'lw-mhint', hint))
+      add(txt)
+      if (chevron) add(mk('span', 'lw-mhint', '›'))
+    }
+    // a row of our own, shaped like `ref` (a Hermes row in the same menu): its classes, none of Radix's wiring
+    const ownRow = (ref, kind, role) => {
+      const r = ref.cloneNode(false)
+      for (const a of [...r.attributes]) if (a.name === 'id' || a.name.startsWith('data-') || a.name.startsWith('aria-')) r.removeAttribute(a.name)
+      r.setAttribute('data-lw-row', kind)
+      r.setAttribute('role', role)
+      r.setAttribute('tabindex', '-1')
+      return r
+    }
+    const hiddenByUs = el => {
+      el.setAttribute('data-lw-hide', '')
+    }
+    function syncMenu(menu, kind) {
+      const portal = kind === 'opts' || kind === 'more'
+      const speak = speakRowOf(kind, menu)
+      if (!speak) return
+      if (!menu.hasAttribute('data-lw-menu')) {
+        menu.setAttribute('data-lw-menu', kind)
+        if (Date.now() - healthAskedAt > 5000) {
+          healthAskedAt = Date.now()
+          Promise.resolve()
+            .then(() => checkHealth())
+            .catch(() => {})
+        }
+      }
+      // Hermes's duplicates: the call-kind note (voice conversation) in the ▾; the conversation start + its engine
+      // rows above the dictation row in the folded menu
+      if (kind === 'opts') for (const n of menu.querySelectorAll('[role="note"]')) if (!n.hasAttribute('data-lw-row')) hiddenByUs(n)
+      if (kind === 'fold') {
+        for (const c of [...menu.children]) {
+          if (c.matches('[data-lw-dict]') || c.querySelector('[data-lw-dict]')) break
+          if (!c.hasAttribute('data-lw-row')) hiddenByUs(c)
+        }
+      }
+      // Spoken replies: Hermes's "Read replies aloud" row, rerouted (its own checked state is put back by unMenus)
+      if (!speak.hasAttribute('data-lw-over')) speak.dataset.lwChecked = speak.getAttribute('aria-checked') ?? ''
+      speak.setAttribute('data-lw-over', 'speak')
+      paintRow(speak, { portal, label: 'Spoken replies', hint: 'Better Voice reads replies aloud in hands-free', checked: !!P().speakReplies })
+      // Hands-free, just above it
+      let hfMenuRow = menu.querySelector('[data-lw-row="hf"]')
+      if (!hfMenuRow) {
+        hfMenuRow = ownRow(speak, 'hf', 'menuitemcheckbox')
+        speak.before(hfMenuRow)
+      }
+      const hfHint = hf.on ? 'Listening. Stopping sends your message' : P().handsFree ? 'Keeps listening across messages' : 'Off in Better Voice settings; this turns it on'
+      paintRow(hfMenuRow, { portal, label: 'Hands-free', hint: hfHint, checked: !!hf.on })
+      // engine status + Better Voice settings, just below
+      let st = menu.querySelector('[data-lw-row="status"]')
+      if (!st) {
+        st = mk('div', portal ? 'portal-composer-voice-note lw-note' : 'lw-note')
+        st.setAttribute('data-lw-row', 'status')
+        st.setAttribute('role', 'note')
+        speak.after(st)
+      }
+      const busy = !!S.recording || S.takes.some(t => t.state === 'processing')
+      const line = engineLine(lastHealth, { healthy: S.healthy, serverOff: S.serverOff, busy })
+      if (st.textContent !== line) st.textContent = line
+      let set = menu.querySelector('[data-lw-row="settings"]')
+      if (!set) {
+        set = ownRow(speak, 'settings', 'menuitem')
+        st.after(set)
+      }
+      paintRow(set, { portal, label: 'Better Voice settings', chevron: true })
+    }
+    // the classic fan (VoiceFan: hover the mic): its discs are [Read replies aloud, wake word]; the first is rerouted
+    function syncFan() {
+      const hub = document.querySelector(`${COMPOSER} button[data-lw-mic][aria-haspopup]`)
+      // the fan is a role=group of pressed-state discs in its own portal on <body>, open while the hub is expanded
+      const fans = hub && hub.getAttribute('aria-expanded') === 'true'
+        ? [...document.body.children]
+            .map(c => (c.matches('[role="group"]') ? c : c.querySelector(':scope > [role="group"]')))
+            .filter(g => g && g.querySelectorAll(':scope > button[aria-pressed]').length === 2) // [speaker, wake word]
+        : []
+      for (const fan of fans) {
+        const disc = fan.querySelector(':scope > button[aria-pressed]')
+        if (!disc || !hub) continue
+        if (!disc.hasAttribute('data-lw-speak')) {
+          disc.dataset.lwLabel = disc.getAttribute('aria-label') || ''
+          disc.dataset.lwPressed = disc.getAttribute('aria-pressed') || 'false'
+          disc.setAttribute('data-lw-speak', '')
+        }
+        const on = !!P().speakReplies
+        const tip = on ? 'Better Voice: stop spoken replies (hands-free)' : 'Better Voice: spoken replies (hands-free)'
+        if (disc.getAttribute('aria-pressed') !== String(on)) disc.setAttribute('aria-pressed', String(on))
+        if (disc.getAttribute('aria-label') !== tip) disc.setAttribute('aria-label', tip)
+      }
+    }
+    function unMenus() {
+      document.querySelectorAll('[data-lw-row]').forEach(n => n.remove())
+      document.querySelectorAll('.lw-ov').forEach(n => n.remove())
+      for (const n of document.querySelectorAll('[data-lw-over]')) {
+        n.removeAttribute('data-lw-over')
+        if (n.dataset.lwChecked) n.setAttribute('aria-checked', n.dataset.lwChecked)
+        delete n.dataset.lwChecked
+        delete n.dataset.lwSig
+      }
+      document.querySelectorAll('[data-lw-hide]').forEach(n => n.removeAttribute('data-lw-hide'))
+      document.querySelectorAll('[data-lw-menu]').forEach(n => n.removeAttribute('data-lw-menu'))
+      for (const d of document.querySelectorAll('button[data-lw-speak]')) {
+        d.removeAttribute('data-lw-speak')
+        d.setAttribute('aria-label', d.dataset.lwLabel || '')
+        d.setAttribute('aria-pressed', d.dataset.lwPressed || 'false')
+        delete d.dataset.lwLabel
+        delete d.dataset.lwPressed
+      }
+    }
+    function syncMenus() {
+      if (disposed) return
+      if (!P().replaceVoice) {
+        if (document.querySelector('[data-lw-row], [data-lw-over], [data-lw-hide], button[data-lw-speak]')) unMenus()
+        return
+      }
+      for (const menu of document.querySelectorAll('[role="menu"]')) {
+        const id = menu.getAttribute('aria-labelledby')
+        const trig = id ? document.getElementById(id) : null
+        const kind = voiceMenuKind(trig, menu)
+        if (!kind) continue
+        if (kind === 'fold') trig.setAttribute('data-lw-vtrig', '')
+        syncMenu(menu, kind)
+      }
+      syncFan()
+    }
+    // a click on one of Better Voice's menu rows / the rerouted Hermes row / the fan disc (capture, before React)
+    function menuClick(e) {
+      if (!P().replaceVoice) return false
+      const t = e.target instanceof Element ? e.target : null
+      const row = t?.closest('[data-lw-row], [data-lw-over], button[data-lw-speak]')
+      if (!row) return false
+      eat(e)
+      const what = row.getAttribute('data-lw-row') || row.getAttribute('data-lw-over') || 'speak'
+      const targetNow = () => {
+        const id = row.closest('[role="menu"]')?.getAttribute('aria-labelledby')
+        const trig = id ? document.getElementById(id) : null
+        return trig?.closest(COMPOSER) ? targetOf(trig) : focusedTarget()
+      }
+      if (what === 'speak') update({ speakReplies: !P().speakReplies })
+      else if (what === 'hf') {
+        if (hf.on) hfStop('menu')
+        else if (S.healthy) {
+          if (!P().handsFree) update({ handsFree: true }) // the user asked for it here: the feature turns on
+          hfStart(targetNow())
+        }
+      } else if (what === 'settings') {
+        if (hasSettingsPage && typeof pluginSettingsHref === 'function') host.navigate(pluginSettingsHref(PLUGIN_ID))
+      }
+      syncMenus()
+      return true
+    }
+    // Radix mounts a menu into a fresh portal when its trigger is pressed (pointerdown / Enter / Space / arrow keys)
+    // and the fan opens on hover: re-sync over the next frames after such an input (the 400 ms tick is the backstop).
+    // No document-wide observer (catalog rule 8).
+    let menuKick = 0 // frames left to re-sync (a new input restarts the count)
+    let menuStepping = false
+    const kickMenus = () => {
+      if (!P().replaceVoice) return
+      menuKick = 6
+      const once = () => {
+        if (disposed) return
+        try {
+          syncMenus()
+        } catch (err) {
+          console.warn('[better-voice] voice menu', err)
+        }
+      }
+      ctx.setTimeout(once, 0) // the menu this input opens is in the DOM by then
+      if (menuStepping) return
+      menuStepping = true
+      const step = () => {
+        once()
+        if (!disposed && --menuKick > 0) ctx.setTimeout(step, menuKick > 3 ? 16 : 60)
+        else menuStepping = false
+      }
+      ctx.setTimeout(step, 16)
+    }
+    const applyHideVoice = () => root.toggleAttribute('data-lw-hide-voice', !!P().replaceVoice)
     applyHideVoice()
     const applyAnim = () => (P().animations ? root.removeAttribute('data-lw-anim') : root.setAttribute('data-lw-anim', 'off'))
     applyAnim()
@@ -1570,7 +1850,16 @@ export default {
       for (const el of document.querySelectorAll(COMPOSER)) {
         const st = composerLw(el.dataset.composerTarget, { recording: S.recording, takes: S.takes, hf })
         if ((el.dataset.lwSt || null) !== st) st ? (el.dataset.lwSt = st) : delete el.dataset.lwSt
+        // the Dictate button Better Voice owns: pressed while it records / hands-free runs here; its name says so
+        for (const b of el.querySelectorAll('button[data-lw-dictate]')) {
+          const pressed = st === 'recording' || st === 'hf' ? 'true' : 'false'
+          if (b.getAttribute('aria-pressed') !== pressed) b.setAttribute('aria-pressed', pressed)
+          const hfHere = hf.on && hf.target === el.dataset.composerTarget // hands-free here (red while a take records)
+          const tip = dictateTip(hfHere ? 'hf' : st, { handsFree: P().handsFree, micTap: P().hfMicTap })
+          if (b.getAttribute('aria-label') !== tip) b.setAttribute('aria-label', tip)
+        }
       }
+      syncMenus()
       if (S.recording) return
       if (S.takes.some(t => t.state === 'processing')) root.dataset.lw = 'busy'
       else if (hf.on) root.dataset.lw = 'hf'
@@ -1621,6 +1910,7 @@ export default {
     }
     const tagMics = () => {
       for (const b of document.querySelectorAll('button[aria-label]')) {
+        if (b.hasAttribute('data-lw-dictate')) continue // the Portal Dictate button (below)
         const on = isMic(b)
         if (on !== b.hasAttribute('data-lw-mic')) {
           on ? b.setAttribute('data-lw-mic', '') : b.removeAttribute('data-lw-mic')
@@ -1633,6 +1923,35 @@ export default {
         const on = isDictationItemLike(it.getAttribute('role'), it.textContent)
         if (on !== it.hasAttribute('data-lw-dict')) on ? it.setAttribute('data-lw-dict', '') : it.removeAttribute('data-lw-dict')
       }
+      // the Portal Dictate button: Better Voice's mic while replaceVoice is on (data-lw-mic = same looks as the
+      // classic mic: red / waveform / accent); off = Hermes's own again, name restored
+      const own = !!P().replaceVoice
+      for (const b of document.querySelectorAll('button.portal-composer-mic, button[data-dictation]')) {
+        const on = own && isDictateBtn(b)
+        if (on === b.hasAttribute('data-lw-dictate')) {
+          if (on) ensureWave(b)
+          continue
+        }
+        levelStale = true
+        if (on) {
+          b.dataset.lwLabel = b.getAttribute('aria-label') || ''
+          b.setAttribute('data-lw-dictate', '')
+          b.setAttribute('data-lw-mic', '')
+          ensureWave(b)
+        } else untagDictate(b)
+      }
+    }
+    const untagDictate = b => {
+      b.removeAttribute('data-lw-dictate')
+      b.removeAttribute('data-lw-mic')
+      b.querySelector(':scope > .lw-wave')?.remove()
+      if (b.dataset.lwPos) {
+        b.style.removeProperty('position')
+        delete b.dataset.lwPos
+      }
+      if (b.dataset.lwLabel !== undefined) b.setAttribute('aria-label', b.dataset.lwLabel)
+      delete b.dataset.lwLabel
+      b.setAttribute('aria-pressed', b.dataset.dictation === 'on' ? 'true' : 'false')
     }
     tagMics()
     ctx.setInterval(() => {
@@ -3343,6 +3662,7 @@ export default {
       const key = scopeNow().key // the scope this request goes to (read synchronously, like pluginRest)
       try {
         const r = await api('/health')
+        if (key === scopeNow().key) lastHealth = r // the voice menu's engine line
         if (health.record(key, r).healthy) {
           notices.delete(key)
           if (!orphansChecked) {
@@ -3998,15 +4318,30 @@ export default {
       if (swallow && e.button === swallow.button && Date.now() < swallow.until) eat(e)
     }
 
+    // the Portal Dictate button while Better Voice owns it (replaceVoice): Hermes's own dictation must never start
+    // from it, even while the backend is unreachable (then the press does nothing; the bar says why)
+    const ownedDictate = b => !!b && !!P().replaceVoice && isDictateBtn(b)
     const micBtn = e => {
       const b = e.target instanceof Element ? e.target.closest('button') : null
-      return b && isMic(b) ? b : null
+      return b && (isMic(b) || ownedDictate(b)) ? b : null
+    }
+    // a tap / Enter / Space / the Hermes shortcut: toggle. Hands-free when that is on and "Mic tap starts hands-free".
+    const micToggle = (target, why = 'mic') => {
+      if (hf.on) return hfStop(why)
+      if (S.recording) return stopTake('release')
+      if (P().handsFree && P().hfMicTap) return hfStart(target)
+      ensureMic().catch(() => {})
+      startTake(target, false)
     }
 
     const onPointerDown = e => {
-      if (!S.healthy || e.button !== 0) return
+      if (e.button !== 0) return
       const btn = micBtn(e)
       if (!btn) return
+      if (!S.healthy) {
+        if (ownedDictate(btn)) eat(e) // never Hermes's dictation; the classic mic falls back to it as before
+        return
+      }
       e.preventDefault()
       e.stopImmediatePropagation()
       const target = targetOf(btn)
@@ -4053,30 +4388,36 @@ export default {
       return trig && trig.closest(COMPOSER) ? { it, trig } : null
     }
     const onClick = e => {
-      if (!S.healthy) return
+      if (menuClick(e)) return // Better Voice's rows in Hermes's voice menus (replaceVoice)
+      if (!S.healthy) {
+        const b = e.target instanceof Element ? e.target.closest('button') : null
+        if (ownedDictate(b)) eat(e)
+        return
+      }
       const di = dictItem(e)
       if (di) {
         eat(e)
-        if (hf.on) hfStop('menu')
-        else if (S.recording) stopTake('release')
-        else if (P().handsFree && P().hfMicTap) hfStart(targetOf(di.trig))
-        else {
-          ensureMic().catch(() => {})
-          startTake(targetOf(di.trig), false)
-        }
+        micToggle(targetOf(di.trig), 'menu')
         return
       }
       const btn = micBtn(e)
       if (!btn) return
       e.preventDefault()
       e.stopImmediatePropagation()
-      if (e.detail === 0) {
-        // keyboard activation (Enter/Space on the focused button): plain toggle (hands-free when that is on)
-        if (hf.on) hfStop('mic')
-        else if (S.recording) stopTake('release')
-        else if (P().handsFree && P().hfMicTap) hfStart(targetOf(btn))
-        else startTake(targetOf(btn), false)
-      }
+      // keyboard activation (Enter/Space on the focused button): plain toggle (hands-free when that is on)
+      if (e.detail === 0) micToggle(targetOf(btn), 'mic')
+    }
+    // Hermes's dictation shortcut (composer.dictate, ⌃⇧D by default or whatever the user bound it to): Hermes turns
+    // the key into a 'hermes:composer-dictation' window event for one composer (composer/focus.ts
+    // requestComposerDictation). Caught first (capture, at the window) so Hermes's own dictation never starts, and
+    // it toggles Better Voice in that composer instead. The user's binding is honoured because Hermes resolves it.
+    const DICTATION_EVENT = 'hermes:composer-dictation'
+    const onDictationRequest = e => {
+      if (!P().replaceVoice) return
+      e.stopImmediatePropagation()
+      if (!S.healthy) return
+      const target = typeof e.detail?.target === 'string' && e.detail.target ? e.detail.target : focusedTarget()
+      micToggle(target, 'mic')
     }
 
     const onBlur = () => {
@@ -4093,6 +4434,16 @@ export default {
     ctx.addEventListener(window, 'pointerup', onPointerUp, opts)
     ctx.addEventListener(window, 'pointercancel', onPointerUp, opts)
     ctx.addEventListener(window, 'click', onClick, opts)
+    ctx.addEventListener(window, DICTATION_EVENT, onDictationRequest, opts)
+    // a voice menu / the fan may be opening: give Better Voice's rows to it (kickMenus)
+    const onMenuInput = e => {
+      const t = e.target instanceof Element ? e.target : null
+      if (!t || !P().replaceVoice) return
+      if (e.type === 'keydown' && !['Enter', ' ', 'ArrowDown', 'ArrowUp'].includes(e.key)) return
+      if (e.type === 'pointerover' && !t.closest('button[data-lw-mic]')) return
+      if (t.closest(COMPOSER) || t.closest('[role="menu"]')) kickMenus()
+    }
+    for (const type of ['pointerdown', 'keydown', 'pointerover']) ctx.addEventListener(window, type, onMenuInput, opts)
     ctx.addEventListener(window, 'mousedown', onMouseDown, opts)
     ctx.addEventListener(window, 'mouseup', onMouseUp, opts)
     ctx.addEventListener(window, 'auxclick', onAuxClick, opts)
@@ -4658,6 +5009,10 @@ export default {
       prefs.set(next)
       applyHideVoice()
       applyAnim()
+      if (prev.replaceVoice !== next.replaceVoice) {
+        tagMics() // the Dictate button becomes Better Voice's / Hermes's again
+        syncLw()
+      }
       // a not-yet-started hold of the old trigger is dropped; a started one still ends on its own key/button
       if (!sameTrigger(prev.trigger, next.trigger) || !sameOptTrigger(prev.trigger2, next.trigger2)) disarmHold()
       if (prev.duckOthers && !next.duckOthers) duck.stop() // turned off mid-take: put the volume back now
@@ -5583,13 +5938,16 @@ export default {
           ]),
           Section('sApp', 'Hermes interface', [
           jsx(ToggleRow, {
-            key: 'hide',
-            label: 'Hide voice-conversation button',
+            key: 'replace',
+            label: 'Better Voice replaces Hermes\'s voice controls',
             description:
-              'Hide Hermes\'s own voice-mode button ("Start voice conversation", or "Talk to Hermes" in the redesigned ' +
-              'composer). Better Voice hands-free replaces it; Hermes\'s voice shortcut (Ctrl+B) still opens it.',
-            checked: p.hideVoiceModeButton,
-            onChange: on => update({ hideVoiceModeButton: on })
+              'Hermes\'s Dictate button and its dictation shortcut (⌃⇧D unless you changed it) use Better Voice: tap ' +
+              'to dictate (or start hands-free), hold to talk. The voice menu beside the mic carries Hands-free, Spoken ' +
+              'replies, the engine status and these settings, and Hermes\'s duplicates are hidden (its voice-' +
+              'conversation button, "Read replies aloud"). The wake word stays Hermes\'s. Off: all of it is Hermes\'s ' +
+              'own again; the classic mic stays Better Voice\'s either way.',
+            checked: p.replaceVoice,
+            onChange: on => update({ replaceVoice: on })
           })
           ])
         ]
@@ -5674,6 +6032,9 @@ export default {
       document.querySelectorAll('[data-lw-st]').forEach(el => el.removeAttribute('data-lw-st'))
       root.style.removeProperty('--lw-level')
       style.remove()
+      unMenus()
+      document.querySelectorAll('button[data-lw-dictate]').forEach(untagDictate)
+      document.querySelectorAll('[data-lw-vtrig]').forEach(b => b.removeAttribute('data-lw-vtrig'))
       document.querySelectorAll('[data-lw-mic]').forEach(b => {
         b.removeAttribute('data-lw-mic')
         b.querySelector(':scope > .lw-wave')?.remove()
