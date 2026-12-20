@@ -79,7 +79,7 @@ const DEFAULTS = {
   animations: true, // live words fade in from the accent; landed text glows briefly (off under prefers-reduced-motion)
   removeFillers: true, // drop "um", "uh", "erm", "hmm" from the inserted text and the live preview
   // hands-free mode: keeps listening, sends after a pause, until you turn it off
-  handsFree: false, // the feature (its triggers do nothing while off)
+  handsFree: true, // the feature: on by default so a mic tap starts hands-free (Telegram-style: tap = hands-free, hold = talk)
   hfTrigger: null, // tap to start/stop: a key or mouse button, never one of the hold triggers, never Space
   hfMicTap: true, // tapping the mic starts hands-free (holding it is still push-to-talk)
   hfPauseSend: false, // send after a pause; off ("Never"): the message sends when you stop hands-free (or "send it")

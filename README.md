@@ -157,7 +157,7 @@ switched in **Settings → Plugins → Better Voice → Engines** without downlo
   line, `Block` puts each take in its own paragraph).
 - **Sending:** auto-send after transcribing (off by default) with its delay, and include attachments.
 - **Hermes interface:** **Better Voice replaces Hermes's voice controls** (on by default): Hermes's Dictate button and its dictation shortcut (⌃⇧D) are Better Voice's, the voice menu beside the mic carries Better Voice's options, and Hermes's duplicates (its voice-conversation button, "Read replies aloud") are hidden. Turn it off for all of Hermes's own voice controls.
-- **Hands-free:** **Hands-free mode** (off by default) and, under it: **Start/stop key**, **Tap the mic to start**,
+- **Hands-free:** **Hands-free mode** (on by default: tap the voice button for hands-free, hold it to talk) and, under it: **Start/stop key**, **Tap the mic to start**,
   **Double-tap Space to start** (off by default), **Send after a pause** (off by default; when on, a **Pause
   length** of 0.5–30 s, 2 s to start),
   **Keep listening after Hermes replies**, **Turn off after** (2 / **5** / 15 / 30 min) and **Voice commands** with
@@ -204,11 +204,11 @@ live preview's text.
 
 ## Hands-free mode
 
-Talk to Hermes without holding anything. Turn it on in **Settings → Plugins → Better Voice → Hands-free**, then start
-it in one of these ways:
+Talk to Hermes without holding anything. It's on by default (turn it off in **Settings → Plugins → Better Voice →
+Hands-free**). Start it in one of these ways:
 
 - tap your **start/stop key** (a key or mouse button you pick; it works anywhere in the window);
-- tap the composer **mic** (holding the mic is still push-to-talk);
+- tap the composer **voice button** (holding it is push-to-talk, like Telegram);
 - use **⌘K → Better Voice: start/stop hands-free**, or give it a shortcut in Hermes **Settings → Keybindings**;
 - **double-tap Space** in an empty composer (off by default).
 

@@ -260,7 +260,7 @@ has('any key stops the reply', /if \(hf\.speech\) stopSpeaking\(\) \/\/ any key 
 has('spoken only for the hands-free chat, only when on', /if \(!hf\.on \|\| !P\(\)\.speakReplies \|\| disposed\) return/)
 
 // ── the rest of Phase 1 ──
-eq('hands-free off by default', sanitize({}).handsFree, false)
+eq('hands-free on by default (tap = hands-free, hold = talk)', sanitize({}).handsFree, true)
 eq('start/stop key: none by default', sanitize({}).hfTrigger, null)
 eq('start/stop key: a valid key kept', sanitize({ hfTrigger: { kind: 'key', code: 'AltRight' } }).hfTrigger, { kind: 'key', code: 'AltRight' })
 eq('start/stop key: never Space', sanitize({ trigger: { kind: 'key', code: 'F13' }, hfTrigger: { kind: 'key', code: 'Space' } }).hfTrigger, null)
