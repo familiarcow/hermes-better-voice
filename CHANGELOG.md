@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.1.1 (2026-12-22)
+- **Fix: the microphone stayed open (macOS orange dot) after typing a space.** Pressing Space in a composer warms the mic so a hold never clips the first word; a plain tap that never became a take didn't close it. It now closes 2 s after such a tap, and when a take is abandoned while the mic was still opening (chat switched, cancelled, hands-free stopped).
+
 ## 1.1.0 (2026-12-20)
 Hands-free mode, one voice button, ⌘Z undo of a whole take, a pluggable engine (FastConformer live preview + mlx-whisper final on Apple Silicon), one shared engine across profiles, Settings as the single source of truth, and lower-other-audio while dictating.
 
