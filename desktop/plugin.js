@@ -547,6 +547,7 @@ const SEND_RETRY_MS = 10_000
 const PENDING = new Set(['recording', 'processing', 'ready', 'inserting'])
 const MIN_TAKE_S = 0.35
 const WARM_MS = 30_000
+const ARM_WARM_MS = 2_000 // after an arm that never became a take (a typed space): close the warmed mic soon
 const PREROLL_SAMPLES = 8000 // 500 ms @ 16 kHz
 
 // ── mic capture: AudioWorklet (ScriptProcessorNode is deprecated) ──
@@ -2273,12 +2274,12 @@ export default {
       return micOpening
     }
 
-    const scheduleWarmClose = () => {
+    const scheduleWarmClose = (ms = WARM_MS) => {
       clearTimeout(warmTimer)
       if (hf.on) return // an open hands-free mic stays open
       warmTimer = setTimeout(() => {
-        if (!S.recording && !hf.on) closeMic()
-      }, WARM_MS)
+        if (!S.recording && !hf.on && !hold) closeMic()
+      }, ms)
     }
 
     // The level lives ONLY on the elements that draw it (tagged mic buttons + the bar's .lw-ic icon), never on
@@ -2463,12 +2464,13 @@ export default {
       }
       starting = null
       if (S.recording) return false
-      if (scopeNow().key !== scope0 || !S.healthy) return false // the chat changed to another agent while the mic opened
+      const bail = () => (scheduleWarmClose(), false) // no take after all: the mic it opened must still close
+      if (scopeNow().key !== scope0 || !S.healthy) return bail() // the chat changed to another agent while the mic opened
       if (discardWanted) {
         discardWanted = false
-        return false
+        return bail()
       }
-      if (opt.hf && (!hf.on || hf.session !== session0)) return false // hands-free stopped while the mic opened
+      if (opt.hf && (!hf.on || hf.session !== session0)) return bail() // hands-free stopped while the mic opened
       const t = newTake(target)
       t.hold = hold
       if (opt.hf) hfMark(t)
@@ -4429,6 +4431,7 @@ export default {
       clearTimeout(hold.timer)
       const { started, tapSpace, kind, code, emptyBox } = hold
       hold = null
+      if (!started) scheduleWarmClose(ARM_WARM_MS) // a tap, not a take: the mic armHold warmed must not stay open
       if (started) stopTake('release')
       else if (tapSpace) document.execCommand('insertText', false, ' ') // it was a plain space tap: type it over the highlight like normal
       else if (kind === 'key' && code === 'Space' && emptyBox && P().handsFree && P().hfDoubleSpace && dbl.tap(Date.now()))
@@ -4438,6 +4441,7 @@ export default {
       if (hold && !hold.started) {
         clearTimeout(hold.timer)
         hold = null
+        scheduleWarmClose(ARM_WARM_MS)
       }
     }
     const armHold = (spec, target, delay, onStart) => {
