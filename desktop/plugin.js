@@ -2459,17 +2459,24 @@ export default {
     }
 
     let ticker = 0
-    let starting = null // pending start (mic opening)
+    let starting = null // pending start (mic opening): { target, hold, opt, scope }
     let stopWanted = false
     let discardWanted = false // Escape pressed while the mic was still warming up
 
     // opt.hf: a hands-free take (started by the voice-activity detector; ends on a pause, no per-take beeps)
     const startTake = async (target, hold, opt = {}) => {
+      if (starting && !S.recording && !opt.hf && S.healthy) {
+        // pressed again while the mic is still opening: the take that is about to start is this press's
+        Object.assign(starting, { target, hold, opt, scope: scopeNow().key })
+        stopWanted = false
+        discardWanted = false
+        return true
+      }
       if (!S.healthy || S.recording || starting) return false
       stopSpeaking() // you're talking: a reply being read out stops at once
-      const scope0 = scopeNow().key
+      const mine = { target, hold, opt, scope: scopeNow().key }
       const session0 = hf.session
-      starting = true
+      starting = mine
       stopWanted = false
       discardWanted = false
       let m
@@ -2481,9 +2488,10 @@ export default {
         return false
       }
       starting = null
+      ;({ target, hold, opt } = mine)
       if (S.recording) return false
       const bail = () => (scheduleWarmClose(), false) // no take after all: the mic it opened must still close
-      if (scopeNow().key !== scope0 || !S.healthy) return bail() // the chat changed to another agent while the mic opened
+      if (scopeNow().key !== mine.scope || !S.healthy) return bail() // the chat changed to another agent while the mic opened
       if (discardWanted) {
         discardWanted = false
         return bail()

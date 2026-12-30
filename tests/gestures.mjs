@@ -72,4 +72,18 @@ for (const k of ['Enter', 'Escape'])
     eq(`${k} while a hold is only armed closes the mic it warmed`, [open, env.mics.size], [1, 0])
   })
 
+// ── pressing again while the mic opens (G4) ──
+await run('second hold while the mic opens', {}, async () => {
+  env.gumDelay = 1200
+  key('keydown', 'Space')
+  await sleep(400) // started, mic not open yet
+  key('keyup', 'Space')
+  key('keydown', 'Space')
+  await sleep(1300)
+  await speak(800)
+  eq('a second hold while the mic is still opening records', state(), 'recording')
+  key('keyup', 'Space')
+  eq('...and lands', [await until(() => text()), text()], [true, 'hello there my friend again'])
+})
+
 done()

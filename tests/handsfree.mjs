@@ -255,7 +255,7 @@ eq('speakable: code, links and markdown are not read out', speakable('**Done.** 
 eq('speakable: headings and bullets plain', speakable('# Title\n- item one\n- item two', 'all'), 'Title item one item two')
 eq('echo guard: a take repeating the spoken reply is dropped', isEcho('the tests pass now', 'Great news. The tests pass now.'), true)
 eq('echo guard: short or different takes are kept', [isEcho('yes', 'yes it is'), isEcho('fix the build please', 'The tests pass.')], [false, false])
-has('talking (a take starting) stops the reply', /const startTake = async \(target, hold, opt = \{\}\) => \{\s*if \(!S\.healthy \|\| S\.recording \|\| starting\) return false\s*stopSpeaking\(\)/)
+has('talking (a take starting) stops the reply', /const startTake = async \(target, hold, opt = \{\}\) => \{[\s\S]{0,500}?if \(!S\.healthy \|\| S\.recording \|\| starting\) return false\s*stopSpeaking\(\)/)
 has('any key stops the reply', /if \(hf\.speech\) stopSpeaking\(\) \/\/ any key stops a reply being read out/)
 has('spoken only for the hands-free chat, only when on', /if \(!hf\.on \|\| !P\(\)\.speakReplies \|\| disposed\) return/)
 
