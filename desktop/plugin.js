@@ -2721,6 +2721,11 @@ export default {
             if (r && typeof r.confirmed === 'string') t.confirmed = r.confirmed // live corrections ('' / absent = none)
             else if (r) t.confirmed = ''
             if (t.hf && t.state === 'recording') hfPreviewCmd(t)
+            if (r && r.full && S.recording === t) {
+              // the gateway keeps 10 minutes per take: stop here rather than record audio that is dropped
+              stopTake('cap')
+              toast('Dictation stopped at the 10-minute limit. Start a new one to keep going.', 'warning')
+            }
             backoff = 500
             t.failSince = 0
             notify()
@@ -2736,7 +2741,19 @@ export default {
         } catch (e) {
           if (t.aborted || disposed) return
           const msg = String(e?.message || e)
-          if (/not_recording/.test(msg)) return poll(t)
+          if (/not_recording|truncated/.test(msg)) {
+            // the gateway ended the take after an upload gap and has only part of it: hand it the whole take
+            if (t.sent < t.n * 2 || /truncated/.test(msg)) {
+              t.recovered = true
+              try {
+                await recover(t)
+                if (t.aborted) return dropRemote(t)
+              } catch {
+                /* poll's own recovery and give-up still apply */
+              }
+            }
+            return poll(t)
+          }
           if (/unknown_take|404/.test(msg)) {
             t.created = false
             t.sent = 0
@@ -2937,6 +2954,16 @@ export default {
           if (r?.partial) t.partial = r.partial
           if (r?.state !== 'done') t.confirmed = typeof r?.confirmed === 'string' ? r.confirmed : '' // keep it while the bar finishes
           setEta(t, r?.eta_ms)
+          if (r?.auto_ended && typeof r.have === 'number' && r.have < t.n * 2 && !t.recovered) {
+            t.recovered = true // ended after an upload gap with part of the audio: replace it with the whole take, once
+            try {
+              await recover(t)
+              if (t.aborted) return dropRemote(t)
+            } catch {
+              /* keep polling what is there */
+            }
+            continue
+          }
           if (r?.state === 'done') {
             await finishBar(t)
             if (disposed || t.aborted || t.state !== 'processing') return
