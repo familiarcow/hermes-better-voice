@@ -307,6 +307,7 @@ eq('Escape exit never sends', hfStopSends('esc', P0), false)
       stopSpeaking: () => w.log.push('hush'),
       unqueue: () => {},
       cancelCountdown: () => false,
+      takesHere: t => w.S.takes.filter(x => x.target === t),
       discardTakes: t => {
         const mine = w.S.takes.filter(x => x.target === t)
         w.log.push('discard:' + t)

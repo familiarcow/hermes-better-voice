@@ -3316,9 +3316,13 @@ export default {
 
     // Escape: a clean exit. Whatever is recording or transcribing for this composer is thrown away: nothing is
     // transcribed, nothing is inserted, no undo. Returns true if there was anything to discard.
+    // Only this chat's: a take still transcribing for a chat you left shares the composer target, and keeps going.
+    const takesHere = target =>
+      S.takes.filter(t => t.target === target && !t.detached && sameChat(t, chatNow()) && (t.state === 'recording' || t.state === 'processing'))
     const discardTakes = target => {
-      const mine = S.takes.filter(t => t.target === target && (t.state === 'recording' || t.state === 'processing'))
+      const mine = takesHere(target)
       if (!mine.length && !(starting && !S.recording)) return false
+      disarmHold()
       if (hold) {
         clearTimeout(hold.timer)
         hold = null
@@ -3343,10 +3347,7 @@ export default {
       e.preventDefault()
       e.stopImmediatePropagation()
       // onKeyDown won't see this key: do its "any other key disarms a not-yet-started key hold" part here
-      if (hold && hold.kind === 'key' && !hold.started) {
-        clearTimeout(hold.timer)
-        hold = null
-      }
+      if (hold && hold.kind === 'key') disarmHold()
     }
     // Escape while hands-free runs in this composer (hfEscape): #1 cancels the current take and keeps listening,
     // #2 (or #1 with nothing to cancel) exits hands-free without sending. Before, Escape only reached the take
@@ -3355,7 +3356,7 @@ export default {
       if (!hf.on || capturing || target !== hf.target || !sameChat(hf.chat, chatNow())) return false
       const key = sendKey(target, focusedSid())
       const hasTake =
-        queues.has(key) || countdowns.has(key) || !!(starting && !S.recording) || S.takes.some(t => t.target === target && (t.state === 'recording' || t.state === 'processing'))
+        queues.has(key) || countdowns.has(key) || !!(starting && !S.recording) || takesHere(target).length > 0
       const step = hfEscape({ here: true, armed: hf.escArmed, hasTake, speaking: !!hf.speech })
       if (step === 'hush') stopSpeaking() // a reply being read out stops first (as any key does)
       else if (step === 'cancel') {

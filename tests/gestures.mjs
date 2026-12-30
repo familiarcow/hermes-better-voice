@@ -39,4 +39,37 @@ await run('no AudioContext', {}, async () => {
   eq('no audio context: the stream is released', env.mics.size, 0)
 })
 
+// ── Escape and Enter ──
+await run('Escape in another chat', {}, async p => {
+  env.hold = true
+  await dictate()
+  await until(() => env.calls.some(c => /\/end$/.test(c)))
+  await goChat('rB', 'sB')
+  const e = key('keydown', 'Escape', { key: 'Escape' })
+  await sleep(30)
+  eq("Escape in chat B leaves chat A's transcribing take alone", [e.defaultPrevented, env.calls.some(c => /^DELETE/.test(c))], [false, false])
+})
+await run('Escape in the same chat', {}, async () => {
+  env.hold = true
+  await dictate()
+  await until(() => env.calls.some(c => /\/end$/.test(c)))
+  const e = key('keydown', 'Escape', { key: 'Escape' })
+  await sleep(30)
+  eq('Escape still discards a take transcribing for this chat', [e.defaultPrevented, env.calls.some(c => /^DELETE/.test(c))], [true, true])
+})
+for (const k of ['Enter', 'Escape'])
+  await run(k + ' during an armed hold', {}, async () => {
+    env.hold = true
+    await dictate()
+    await sleep(WARM + 300) // the mic closed; the take is still transcribing
+    setText('x', 1)
+    key('keydown', 'Space')
+    await sleep(200) // armed and warmed, not started
+    const open = env.mics.size
+    key('keydown', k, { key: k })
+    key('keyup', 'Space')
+    await sleep(2300)
+    eq(`${k} while a hold is only armed closes the mic it warmed`, [open, env.mics.size], [1, 0])
+  })
+
 done()
