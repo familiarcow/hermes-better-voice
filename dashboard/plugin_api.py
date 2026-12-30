@@ -53,16 +53,23 @@ async def _json(request):
         return {}
 
 
+class _TooLarge(Exception):
+    pass
+
+
 async def _file_bytes(request, limit):
+    """The uploaded file's bytes, None if there is no file, or _TooLarge above limit."""
     n = request.headers.get('content-length')
     if n and n.isdigit() and int(n) > limit + 65536:
-        return None
+        raise _TooLarge
     form = await request.form()
     f = form.get('file')
     if f is None or not hasattr(f, 'read'):
         return None
     data = await f.read(limit + 1)
-    return data if len(data) <= limit else None
+    if len(data) > limit:
+        raise _TooLarge
+    return data
 
 
 def _safe_id(v):
@@ -103,17 +110,20 @@ async def audio(take_id: str, request: Request, offset: int = 0):
         return _bad('unknown_take', 404)
     if t.state != 'recording':
         return _bad('not_recording', 409, state=t.state, have=t.have())
-    data = await _file_bytes(request, MAX_CHUNK)
+    try:
+        data = await _file_bytes(request, MAX_CHUNK)
+    except _TooLarge:
+        return _bad('chunk_too_large', 413, limit=MAX_CHUNK, have=t.have())  # send it in slices of at most `limit`
     if data is None:
         return _bad('bad_audio')
-    have = t.have()
-    if offset > have:
-        return _bad('gap', 409, have=have)
-    chunk = data[have - offset:] if offset < have else data
-    chunk = chunk[: len(chunk) // 2 * 2]
-    if chunk:
-        await asyncio.to_thread(t.add_audio, chunk)
+    got = await asyncio.to_thread(t.add_audio, data, offset)  # offset is checked under the take's lock
+    if got == 'gap':
+        return _bad('gap', 409, have=t.have())
+    if got == 'not_recording':  # it ended while this chunk was uploading
+        return _bad('not_recording', 409, state=t.state, have=t.have())
     r = {'have': t.have(), 'partial': t.partial, 'live': bool(t.live)}
+    if t.full:
+        r['full'] = True  # length cap reached: the rest is dropped, /end finishes with what is here
     c = t.confirmed() if hasattr(t, 'confirmed') else ''
     if c:
         r['confirmed'] = c  # live corrections: final-engine text of the stretches decoded so far
@@ -129,8 +139,11 @@ async def end(take_id: str, request: Request):
         return _bad('unknown_take', 404)
     b = await _json(request)
     total = b.get('total_bytes')
-    if isinstance(total, int) and t.state == 'recording' and total > t.have():
-        return _bad('missing_bytes', 409, have=t.have())
+    if isinstance(total, int) and total > t.have() and not t.full:
+        if t.state == 'recording':
+            return _bad('missing_bytes', 409, have=t.have())
+        if t.state != 'cancelled':  # ended early (upload gap): its text covers only `have` bytes -> /recover the whole take
+            return _bad('truncated', 409, have=t.have(), state=t.state, auto_ended=t.auto_ended)
     await asyncio.to_thread(t.end)
     return t.info()
 
@@ -172,7 +185,10 @@ async def recover(request: Request, take_id: str = '', client_id: str = ''):
     import wave
     if not _safe_id(take_id) or take_id.startswith(('stock-', 'file-')):
         return _bad('bad_take_id')
-    data = await _file_bytes(request, MAX_WAV)
+    try:
+        data = await _file_bytes(request, MAX_WAV)
+    except _TooLarge:
+        return _bad('take_too_long', 413, limit=MAX_WAV)
     if data is None:
         return _bad('bad_audio')
     try:
@@ -185,18 +201,12 @@ async def recover(request: Request, take_id: str = '', client_id: str = ''):
     eng = _engine()
     if len(pcm) > sys.modules['_better_voice_engine'].MAX_TAKE_BYTES:
         return _bad('take_too_long', 413)
-    t = eng.get(take_id)
-    if t is not None and t.state in ('queued', 'finalizing', 'done'):
-        return t.info()
     try:
-        t = eng.create(take_id, client_id=client_id[:64], preview=False)  # whole WAV: no live preview to load
+        t = await asyncio.to_thread(eng.recover, take_id, client_id[:64], pcm)
     except RuntimeError as ex:
         if str(ex) == 'too_many_takes':
             return _bad('too_many_takes', 429)
         raise
-    t.live = False
-    t.pcm = bytearray(pcm)
-    await asyncio.to_thread(t.end)
     return t.info()
 
 

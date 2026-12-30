@@ -63,12 +63,9 @@ class LiveWhisperProvider(TranscriptionProvider):
         return 'Better Voice (local streaming preview + turbo)'
 
     def _runtime(self):
-        from hermes_constants import get_hermes_home
-        home = Path(get_hermes_home()).resolve()
-        rt = home / 'better-voice'
-        if not rt.exists() and (home / 'live-whisper').exists():
-            rt = home / 'live-whisper'  # pre-rename install
-        return rt
+        """Where the engines are installed: the same rule the engine uses (this profile's own, else the Hermes root's)."""
+        from hermes_constants import get_default_hermes_root, get_hermes_home
+        return self._backends().engines_dir(Path(get_hermes_home()).resolve(), Path(get_default_hermes_root()).resolve())
 
     def _backends(self):
         m = sys.modules.get('_better_voice_backends')

@@ -53,6 +53,7 @@ AUTO_END_S = 60                       # ...and after this long with no audio (cl
 RESULT_TTL_S = 21600                  # unacked finished results kept this long (6 h: orphan recovery window)
 SPOOL_TTL_S = 86400
 START_TIMEOUT_S = 20.0
+FLUSH_TIMEOUT_S = 3                   # preview worker's final text at end-of-audio; later than this -> drop the worker
 TURBO_SLOT_TIMEOUT_S = 180
 # Per-take decode cap: max(TURBO_CAP_MIN_S, TURBO_CAP_MULT * audio_seconds + TURBO_CAP_PAD_S).
 # Module constants so tests can shrink them instead of waiting minutes.
@@ -210,17 +211,7 @@ def _ert():
     """Where the engines are installed (venvs + model weights): this profile's runtime dir if setup ran here, else the
     one under the Hermes root. Engines are code and public model files, not profile data, so a second profile uses the
     machine's install instead of needing its own ~2 GB copy. Profile data (spool, picks, timings) always stays in _rt()."""
-    rt = _rt()
-    bk = _backends()
-    if bk.has_engines(rt):
-        return rt
-    try:
-        root = bk.runtime_dir(_root())
-        if root != rt and bk.has_engines(root):
-            return root
-    except Exception:
-        pass
-    return rt
+    return _backends().engines_dir(_home(), _root())
 
 
 def _pick(kind):
@@ -907,13 +898,16 @@ class Worker:
         self.send(b'B')
 
     def flush(self):
-        """End-of-audio: ask Moonshine for its final text. Returns it ('' on failure)."""
+        """End-of-audio: ask the worker for its final text. Returns it ('' on failure). A worker that does not answer in
+        time is marked dead: its late answer must never reach the next take."""
         try:
             self.send(b'E')
-            self.final_ev.wait(3)
-            return self.final_text or ''
+            if self.final_ev.wait(FLUSH_TIMEOUT_S):
+                return self.final_text or ''
         except Exception:
-            return ''
+            pass
+        self.dead = True
+        return ''
 
     def kill(self):
         proc, self.proc = self.proc, None
@@ -1022,6 +1016,8 @@ class Take:
         self.language, self.prompt, self.model = language, prompt, model
         self.ext_path = ext_path          # stock transcribe(file) path: decode this file, never delete it
         self.pcm = bytearray()
+        self.received = 0                 # bytes of audio this take ended with (pcm is cleared after the final pass)
+        self.auto_ended = False           # the sweeper ended it (uploads stopped): the client may hold more audio
         self.state = 'recording'
         self.partial = ''
         self.moon = ''
@@ -1050,16 +1046,33 @@ class Take:
 
     # ---- recording ----
     def have(self):
-        return len(self.pcm)
+        return max(self.received, len(self.pcm))
 
-    def add_audio(self, chunk):
+    @property
+    def full(self):
+        """At the length cap: anything sent after this is dropped."""
+        return self.have() >= MAX_TAKE_BYTES
+
+    def add_audio(self, chunk, offset=None):
+        """Append audio. offset = where chunk starts in the take (uploads can repeat or overlap): what is already here
+        is skipped. Returns 'ok', 'gap' (offset is past the end; nothing added) or 'not_recording'."""
         with self.lock:
             if self.state != 'recording':
-                return
+                return 'not_recording'
             self.last_io = time.monotonic()
+            if offset is not None:
+                have = len(self.pcm)
+                if offset > have:
+                    return 'ok' if self.full else 'gap'  # full: the client is past the cap, nothing is missing
+                chunk = chunk[have - offset:]
+                chunk = chunk[: len(chunk) // 2 * 2]
+                if not chunk:
+                    return 'ok'
             room = chunk[: max(0, MAX_TAKE_BYTES - len(self.pcm))]
+            if not room:
+                return 'ok'
             self.pcm += room
-            if self.vad is not None and room:
+            if self.vad is not None:
                 try:
                     for a, b, forced in self.vad.feed(room):
                         if self.stream:
@@ -1072,7 +1085,7 @@ class Take:
             w = self.worker
             if w is not None and self.live:
                 try:
-                    w.send(b'A', bytes(chunk))
+                    w.send(b'A', bytes(room))
                 except Exception:
                     self.live = False
                     self.worker = None
@@ -1080,6 +1093,7 @@ class Take:
                 self.attaching = True
                 self.next_attach = time.monotonic() + 0.5
                 threading.Thread(target=self._attach, daemon=True).start()
+            return 'ok'
 
     def _attach(self):
         w = None
@@ -1116,23 +1130,34 @@ class Take:
             self.e.pool.drop(w)
 
     # ---- ending ----
-    def end(self):
+    def end(self, auto=False):
+        """auto: the sweeper ends it because uploads stopped, not the client."""
         with self.lock:
             if self.state != 'recording':
                 return
+            if auto and time.monotonic() - self.last_io <= AUTO_END_S:
+                return  # audio arrived since the sweeper looked
+            self.received = len(self.pcm)
+            self.auto_ended = auto
             self.state = 'queued'
             w, self.worker = self.worker, None
         if w is not None:
             threading.Thread(target=self._flush, args=(w,), daemon=True).start()
         if not self.pcm and not self.ext_path:
-            self.text, self.source, self.state = '', 'turbo', 'done'
+            if auto:  # nothing ever arrived: a failed upload, not a silent take
+                self.error, self.state = 'no_audio', 'error'
+            else:
+                self.text, self.source, self.state = '', 'turbo', 'done'
             self.done.set()
             return
         if not self.ext_path:
-            try:
-                self.e.spool(self)
-            except Exception:
-                pass  # spool is a recovery aid; the in-memory PCM is still decoded
+            with self.lock:
+                if self.state != 'queued':
+                    return  # cancelled meanwhile: a /recover may already have spooled its replacement under this id
+                try:
+                    self.e.spool(self)
+                except Exception:
+                    pass  # spool is a recovery aid; the in-memory PCM is still decoded
         self.e.turbo.put(self)
 
     def _flush(self, w):
@@ -1173,6 +1198,10 @@ class Take:
 
     def info(self):
         d = {'take_id': self.id, 'state': self.state, 'partial': self.partial, 'live': bool(self.live and self.state == 'recording')}
+        if self.full:
+            d['full'] = True
+        if self.auto_ended:
+            d.update(auto_ended=True, have=self.have())  # a client holding more than `have` should /recover
         if self.state in ('recording', 'queued', 'finalizing'):
             c = self.confirmed()
             if c:
@@ -1330,6 +1359,35 @@ def _clean_env():
     return env
 
 
+def _ffmpeg():
+    """The ffmpeg command, or None. A gateway started by launchd/systemd may not have Homebrew's bin on its PATH."""
+    import shutil
+    return shutil.which('ffmpeg') or next(
+        (p for p in ('/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/usr/bin/ffmpeg') if os.access(p, os.X_OK)), None)
+
+
+def _ffmpeg_pcm(path, max_seconds):
+    """Any audio file -> 16 kHz mono s16le bytes through the ffmpeg command: vendor/local_stt.pcm() without av, same limits."""
+    exe = _ffmpeg()
+    if exe is None:
+        raise RuntimeError('cannot read this audio format: install ffmpeg (or av and numpy in the Hermes environment)')
+    p = Path(path).resolve()
+    if not p.is_file() or not 0 < p.stat().st_size <= _local().MAX_BYTES:
+        raise ValueError('invalid audio')
+    try:
+        r = subprocess.run([exe, '-nostdin', '-hide_banner', '-loglevel', 'error', '-protocol_whitelist', 'file,pipe', '-i', f'file:{p}',
+                            '-map', '0:a:0', '-t', str(max_seconds + 1), '-ar', '16000', '-ac', '1', '-f', 's16le', 'pipe:1'],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=120, env=_clean_env())
+    except subprocess.TimeoutExpired:
+        raise RuntimeError('ffmpeg took too long to read this audio') from None
+    if r.returncode != 0:
+        _log.warning('ffmpeg could not read an audio file: %s', r.stderr.decode('utf-8', 'replace').strip()[-300:])
+        raise RuntimeError('ffmpeg could not read this audio')
+    if len(r.stdout) > max_seconds * 32000:
+        raise ValueError('audio too long')
+    return r.stdout
+
+
 class _EngineGone(RuntimeError):
     """The shared engine's connection ended mid-take (daemon or worker died)."""
 
@@ -1483,15 +1541,20 @@ class SubprocessFinal(FinalBackend):
 
     def _wav_for(self, take, path):
         """The worker reads 16 kHz mono s16 WAV only (no ffmpeg in its venv). Anything else is converted here with the
-        vendored av-based reader. Returns (path, tmp_to_delete_or_None)."""
+        vendored av-based reader, or the ffmpeg command where av is not installed (mlx-only installs).
+        Returns (path, tmp_to_delete_or_None)."""
         if _wav_ok(path):
             return path, None
         import tempfile
-        audio = _local().pcm(path, 600)  # float32 mono 16 kHz; needs av (Hermes env)
-        import numpy as np
+        try:
+            audio = _local().pcm(path, 600)  # float32 mono 16 kHz; needs av and numpy (Hermes env)
+            import numpy as np
+            pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype('<i2').tobytes()
+        except ImportError:
+            pcm = _ffmpeg_pcm(path, 600)
         fd, tmp = tempfile.mkstemp(suffix='.wav')
         os.close(fd)
-        _write_wav(tmp, (np.clip(audio, -1.0, 1.0) * 32767).astype('<i2').tobytes())
+        _write_wav(tmp, pcm)
         return tmp, tmp
 
     def idle_unload(self, idle_s):
@@ -2130,15 +2193,19 @@ class Turbo:
             self._retire(take.route)
             take.fin_at = time.monotonic()
             self.cur = take
-            take.state = 'finalizing'
+            with take.lock:
+                if take.state == 'cancelled':
+                    continue
+                take.state = 'finalizing'
             try:
                 text = self._decode(take)
                 self._record(take, True)
-                if take.state == 'cancelled':
-                    continue
-                take.text = text
-                take.source = 'turbo'
-                take.state = 'done'
+                with take.lock:
+                    if take.state == 'cancelled':
+                        continue
+                    take.text = text
+                    take.source = 'turbo'
+                    take.state = 'done'
             except Exception as ex:
                 if take.state == 'cancelled':
                     continue
@@ -2146,13 +2213,16 @@ class Turbo:
                              take.id, take.engine, take.model, ex, exc_info=True)
                 err = 'timeout' if isinstance(ex, TimeoutError) else (str(ex) or 'transcription_failed')
                 fallback = (take.moon or take.partial or '').strip()
-                if fallback and take.ext_path is None:
-                    take.text, take.source, take.state = fallback, 'preview', 'done'
-                    if err in ('timeout', 'busy'):
-                        take.error = err  # done with preview text, but say why turbo did not run
-                else:
-                    take.error = err
-                    take.state = 'error'
+                with take.lock:
+                    if take.state == 'cancelled':
+                        continue
+                    if fallback and take.ext_path is None:
+                        take.text, take.source, take.state = fallback, 'preview', 'done'
+                        if err in ('timeout', 'busy'):
+                            take.error = err  # done with preview text, but say why turbo did not run
+                    else:
+                        take.error = err
+                        take.state = 'error'
             finally:
                 with take.lock:
                     take.pcm.clear()
@@ -2175,6 +2245,7 @@ class Engine:
         self.turbo = Turbo(self)
         self.takes = {}
         self.lock = threading.Lock()
+        self.recover_lock = threading.Lock()
         self.stop = threading.Event()
         threading.Thread(target=self._sweeper, daemon=True, name='better-voice-sweep').start()
         try:
@@ -2217,7 +2288,7 @@ class Engine:
             try:
                 if now - wav.stat().st_mtime > SPOOL_TTL_S:
                     wav.unlink()
-                    continue
+                    continue  # its .json goes below
                 tid = wav.stem
                 meta = {}
                 mp = d / f'{tid}.json'
@@ -2227,6 +2298,7 @@ class Engine:
                     pcm = w.readframes(w.getnframes())
                 t = Take(self, tid, client_id=meta.get('client_id', 'recovered'), language=meta.get('language'))
                 t.pcm = bytearray(pcm)
+                t.received = len(pcm)
                 t.live = False
                 if isinstance(meta.get('wall'), (int, float)):
                     t.wall = float(meta['wall'])  # keep the original creation time for ordered restore
@@ -2234,6 +2306,12 @@ class Engine:
                 self.takes[tid] = t
                 self.turbo.put(t)
             except Exception:
+                continue
+        for mp in d.glob('*.json'):
+            try:
+                if not mp.with_suffix('.wav').exists():
+                    mp.unlink()
+            except OSError:
                 continue
 
     # ---- takes ----
@@ -2260,6 +2338,22 @@ class Engine:
                 self.takes[tid] = t
                 self._warm_up(t if preview else None)
         return t
+
+    def recover(self, take_id, client_id, pcm):
+        """Queue a take uploaded whole. One that is already queued, decoding or done with at least this much audio is
+        returned as it is; any other (failed, cancelled, cut off) is replaced."""
+        with self.recover_lock:
+            t = self.get(take_id)
+            if t is not None:
+                if t.state in ('queued', 'finalizing', 'done') and len(pcm) <= t.have():
+                    return t
+                t.cancel()
+                self.forget(take_id)
+            t = self.create(take_id, client_id=client_id, preview=False)  # whole take: no live preview to load
+            t.live = False
+            t.pcm = bytearray(pcm)
+            t.end()
+            return t
 
     def _warm_up(self, take=None):
         """Load on demand: a take just started (key down), so load its models while the user talks: the live preview
@@ -2330,7 +2424,11 @@ class Engine:
         t = Take(self, f'file-{uuid.uuid4().hex[:12]}', language=language, prompt=prompt, model=model, ext_path=str(path))
         t.state = 'recording'
         t.end()
-        t.done.wait(timeout)
+        if not t.done.wait(timeout):
+            with t.lock:
+                if t.state not in ('done', 'error'):  # else it finished just now
+                    t.error = 'timeout'
+                    t.cancel()  # skipped if still queued; a decode already running ends on its own, its text is dropped
         return t
 
     def health(self):
@@ -2363,7 +2461,7 @@ class Engine:
                 if t.state == 'recording':
                     idle = now - t.last_io
                     if idle > AUTO_END_S:
-                        t.end()
+                        t.end(auto=True)
                     elif idle > LIVE_IDLE_S and t.worker is not None:
                         t.detach()
                 elif t.state in ('done', 'error', 'cancelled') and now - t.created > RESULT_TTL_S:
