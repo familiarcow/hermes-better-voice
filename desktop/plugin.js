@@ -4611,8 +4611,8 @@ export default {
         // text (and auto-repeat floods it with spaces). Take the key ourselves: focus the composer and start the hold.
         // Never steal it from real controls (buttons, links, inputs, other editors).
         if (el.isContentEditable || el.closest('input, textarea, select, button, a[href], [role="button"], [role="textbox"], [contenteditable="true"], dialog, [role="dialog"], [role="menu"], [role="listbox"]')) return
-        const box = document.querySelector(`${COMPOSER} [contenteditable="true"]`)
-        if (!(box instanceof HTMLElement) || !box.closest(COMPOSER)) return
+        const box = composerBox(focusedTarget()) // the chat on screen's own composer, never another pane's
+        if (!(box instanceof HTMLElement)) return
         if (e.repeat) {
           if (S.recording || hold) eat(e)
           return

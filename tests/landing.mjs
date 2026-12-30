@@ -75,4 +75,20 @@ await run('gateway restart', {}, async () => {
   eq('no request over 1 MiB', Math.max(...env.posts) <= 1024 * 1024, true)
 })
 
+// ── hold Space on the page, two chats open (T9) ──
+await run('two composers', {}, async () => {
+  const tile = box.closest('[data-composer-target]').cloneNode(true)
+  tile.dataset.composerTarget = 'tile:sA' // the focused chat is open as a tile; the main composer is another chat's
+  document.body.append(tile)
+  const e = key('keydown', 'Space', {}, page)
+  eq('hold Space on the page goes to the focused chat’s composer', [e.defaultPrevented, document.activeElement === tile.querySelector('[contenteditable]')], [true, true])
+  key('keyup', 'Space', {}, page)
+  tile.querySelector('[contenteditable]').remove()
+  page.focus()
+  const e2 = key('keydown', 'Space', {}, page)
+  eq('...and does nothing when that has no text box', [e2.defaultPrevented, document.activeElement === page], [false, true])
+  key('keyup', 'Space', {}, page)
+  tile.remove()
+})
+
 done()
