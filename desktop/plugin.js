@@ -141,10 +141,12 @@ export function casePreviewWord(w, i) {
   return w
 }
 
-// Filler sounds only ("um", "uh", "erm", "hmm"…). Words that can carry meaning ("like", "you know", "so") are kept.
-const FILLER_WORD = /^(?:u+[hm]+|u+h+m+|e+r+m+|e+r+|a+h+|h+m+|m+h*m+)$/i
+// Filler sounds only: um, uh, uhm, erm, hmm and their drawn-out forms ("ummm"). Words that can carry meaning ("like",
+// "you know", "so", "err", "mm" as in 5 mm) are kept, and so is anything in capitals (ER, HMM: an acronym).
+const FILLER_WORD = /^(?:um+|uh+|uh+m+|erm+|hm+)$/
 export function isFillerWord(w) {
-  return FILLER_WORD.test(String(w || '').replace(/[.,!?;:…-]+$/, ''))
+  const s = String(w || '').replace(/[.,!?;:…-]+$/, '')
+  return s !== s.toUpperCase() && FILLER_WORD.test(s.toLowerCase())
 }
 export function removeFillers(text) {
   if (typeof text !== 'string' || !text) return text

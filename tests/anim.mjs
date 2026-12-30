@@ -66,6 +66,8 @@ eq('fillers: mid-sentence', removeFillers('I think, um, we should go.'), 'I thin
 eq('fillers: sentence start recapitalised', removeFillers('Um, so we should go. Uh, maybe not.'), 'So we should go. Maybe not.')
 eq('fillers: variants', removeFillers('umm uhh erm hmm okay'), 'Okay')
 eq('fillers: meaning words kept', removeFillers('It was like, you know, umbrella and summer.'), 'It was like, you know, umbrella and summer.')
+eq('fillers: units, acronyms and real words kept', removeFillers('The ER said 5 mm, not to err. An HMM, ah, and UM.'), 'The ER said 5 mm, not to err. An HMM, ah, and UM.')
+eq('fillers: drawn out', removeFillers('Ummm, we uhhh go uhm now hmmm.'), 'We go now.')
 eq('fillers: sentence end kept', removeFillers('We should go, um.'), 'We should go.')
 
 // glow only when the composer already had text
