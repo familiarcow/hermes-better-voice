@@ -275,7 +275,7 @@ function world({ mode = 'inline', focused = 'rA', draft = '' } = {}) {
   const r = await w.key()
   eq('sent take: ⌘Z falls through untouched', [r.eaten, r.replayed], [false, 0])
   has('a send by the Send button drops the stack', /btn instanceof HTMLButtonElement\) \{\n\s+takeUndo\.drop\(key\)/)
-  has('a send by submit() drops the stack', /if \(ok\) \{\n\s+takeUndo\.drop\(key\)\n\s+\/\/ submit\(\) sends the text/)
+  has('a send by submit() drops the stack', /if \(ok\) \{\n\s+markSent\(addr, stored\)\n\s+takeUndo\.drop\(key\)\n\s+\/\/ submit\(\) sends the text/)
 has('Enter by hand drops the stack', /if \(!pend\.length\) return userSent\(target\)/)
 has('...as does the Send button', /const userSent = target => \{[\s\S]{0,200}takeUndo\.drop\(key\)/)
   has('a countdown firing (incl. send away) drops the stack', /hfUnsent\.delete\(key\) \/\/ this send takes the draft as it is\n\s+takeUndo\.drop\(key\)/)

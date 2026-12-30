@@ -1610,7 +1610,6 @@ export default {
       vad: null,
       lastVoice: 0, // the last kept take (the idle timeout counts from here)
       warmAt: 0,
-      sentAt: 0, // its last send (a fresh draft that becomes a chat by that send is still the same conversation)
       lastTake: null, // { text, addr, stored, target }: the last hands-free take that landed ("scratch that" alone removes it)
       timer: 0,
       speech: null, // { src, text, at }: a reply being spoken
@@ -3053,6 +3052,7 @@ export default {
               takeUndo.drop(key) // sent: its takes are not undoable any more
               // the button exists only with a payload (controls.tsx:97,174: empty + idle shows the voice button),
               // so this also sends "attachments only"; submitDraft reads the live editor DOM (use-composer-submit.ts:482-499)
+              markSent(addr, stored)
               btn.click()
               return
             }
@@ -3077,6 +3077,7 @@ export default {
               ok = false
             }
             if (ok) {
+              markSent(addr, stored)
               takeUndo.drop(key)
               // submit() sends the text but leaves the draft in place (attachments too): clear the text as Enter would
               try {
@@ -3463,6 +3464,8 @@ export default {
     // the user sends this composer's message by hand (Enter, the Send button)
     const userSent = target => {
       const key = sendKey(target, focusedSid())
+      const chat = chatNow()
+      markSent(chat.addr, chat.stored)
       cancelCountdown(key) // the auto-send countdown is moot
       takeUndo.drop(key) // and what it sends is no longer a take ⌘Z can take back
       hfUnsent.delete(key)
@@ -4067,10 +4070,47 @@ export default {
     }
     const tileGone = t =>
       typeof t.target === 'string' && t.target.startsWith('tile:') && !document.querySelector(`[data-composer-target="${CSS.escape(t.target)}"]`)
+    // A message sent from a fresh draft (by hand or by voice) turns it into a chat: the same conversation, so what is
+    // being dictated, landing or counting down for the draft goes on there.
+    let draftSent = null // { at, busy }: the last send from a fresh draft, and which chats were replying then
+    const markSent = (addr, stored) => {
+      if (!addr && !stored) draftSent = { at: Date.now(), busy: { ...host.state.busyBySession?.get() } }
+    }
+    const draftBecame = now => {
+      if (chatSeen.addr || chatSeen.stored || !now.addr || !draftSent || Date.now() - draftSent.at > 10_000) return
+      // the chat that send created is the one now focused and replying to it (an older chat you click is not)
+      if (!busyFor(now.addr) || draftSent.busy[now.addr]) return
+      draftSent = null
+      chatSeen = now
+      takeUndo.clear() // its takes were sent
+      if (hf.on && !hf.chat.addr && !hf.chat.stored) hf.chat = now
+      for (const t of S.takes) {
+        if (t.addr || t.stored || t.detached) continue
+        if (hfUnsent.delete(sendKey(t.target, null))) hfUnsent.add(sendKey(t.target, now.addr))
+        t.addr = now.addr
+        t.stored = now.stored
+        t.owner = t.owner || ownerNow()
+      }
+      for (const [key, q] of [...queues]) {
+        if (q.addr) continue
+        queues.delete(key)
+        const to = sendKey(q.target, now.addr)
+        queues.set(to, { ...q, key: to, addr: now.addr })
+      }
+      // a send already counting down for the draft moves with it (the switch rule would cancel it otherwise)
+      for (const cd of [...countdowns.values()]) {
+        if (cd.addr || cd.stored) continue
+        const carrier = { owner: ownerNow(), text: cd.mustInclude }
+        countdowns.delete(cd.key)
+        cd.stop?.()
+        startCountdown(cd.target, now.addr, now.stored, carrier, { delay: Math.max(1, cd.left), hf: cd.hf, why: cd.why })
+      }
+    }
     const checkChat = () => {
       if (disposed) return
       syncScope()
       const now = chatNow()
+      draftBecame(now)
       const moved = !sameChat(now, chatSeen)
       chatSeen = now
       hfCheckChat(now)
@@ -4305,8 +4345,6 @@ export default {
     const hfCdCarrier = t => ({ owner: t.hfPrevCd?.owner ?? t.owner ?? null, text: t.landed || t.text || t.hfPrevCd?.text || t.hfStopText || '' })
     // a hands-free message just went out
     const hfSent = cd => {
-      hf.sentAt = Date.now()
-      hf.sentFromDraft = !cd.addr && !cd.stored
       hf.lastTake = null // "scratch that" never reaches into a sent message
       if (hf.on && !P().hfKeepListening) hfStop('sent') // one message, then off
     }
@@ -4331,8 +4369,6 @@ export default {
       hf.target = target || 'main'
       hf.chat = chatNow()
       hf.lastVoice = Date.now()
-      hf.sentAt = 0
-      hf.sentFromDraft = false
       hf.lastTake = null
       hf.escArmed = false
       hf.hush = false
@@ -4414,33 +4450,9 @@ export default {
       notify()
     }
     const hfToggle = how => (hf.on ? hfStop(how) : hfStart(focusedTarget()))
-    // chat focus moved: a fresh draft that just became a chat through hands-free's own send is the same conversation;
-    // anything else stops hands-free
+    // chat focus moved: that stops hands-free (a fresh draft that became a chat is the same one: draftBecame)
     const hfCheckChat = now => {
       if (!hf.on || sameChat(hf.chat, now)) return
-      // the chat that send created is the one now focused and replying to it (an older chat you click is not)
-      const created =
-        !hf.chat.stored && !hf.chat.addr && hf.sentFromDraft && hf.sentAt && Date.now() - hf.sentAt < 10_000 && !!now.addr && busyFor(now.addr)
-      if (created) {
-        for (const t of S.takes) {
-          if (!t.hf || t.hfSession !== hf.session || t.addr || t.stored) continue
-          t.addr = now.addr
-          t.stored = now.stored
-          t.owner = t.owner || ownerNow()
-        }
-        // a send already counting down for the draft moves with it (the switch rule would cancel it otherwise)
-        for (const cd of [...countdowns.values()]) {
-          if (!cd.hf || cd.addr || cd.stored) continue
-          const left = Math.max(1, cd.left)
-          const carrier = { owner: ownerNow(), text: cd.mustInclude }
-          countdowns.delete(cd.key)
-          cd.stop?.()
-          startCountdown(cd.target, now.addr, now.stored, carrier, { delay: left, hf: true, why: cd.why })
-        }
-        hf.chat = now
-        hf.sentFromDraft = false
-        return
-      }
       hfStop('switch')
     }
 

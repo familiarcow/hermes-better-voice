@@ -8,6 +8,7 @@ const hfKey = async () => {
   key('keyup', 'F13', {}, page)
   await sleep(30)
 }
+const landed1 = async () => (await until(() => acks()), await sleep(60))
 const acks = () => env.calls.filter(c => /\/ack$/.test(c)).length
 // one hands-free sentence, heard as `heard`, until it landed
 const say = async heard => {
@@ -152,6 +153,64 @@ for (const [name, act] of [
     await hfKey() // stop hands-free
     await sleep(600)
     eq(`after ${name}, stopping hands-free does not send what you typed`, env.sent, [])
+  })
+
+// ── the first message of a new chat gives it its id: the same conversation (T6) ──
+const enter = () => {
+  key('keydown', 'Enter', { key: 'Enter' })
+  setText('', 0)
+}
+const becomes = () => {
+  env.busy = { ...env.busy, rN: true }
+  return goChat('rN', 'sN', { become: true })
+}
+const fresh = () => goChat(null, null)
+await run('hands-free, Enter in a new chat', HF, async () => {
+  await fresh()
+  await begin()
+  await say('Fix the login bug')
+  enter()
+  await becomes()
+  eq('hands-free goes on when Enter turns the draft into a chat', state(), 'hf')
+  await say('and add a test')
+  eq('...and the next sentence lands there', text(), 'and add a test')
+})
+await run('push-to-talk across the first send', {}, async () => {
+  await fresh()
+  setText('typed first message', 19)
+  enter()
+  env.texts = ['and also add a test']
+  key('keydown', 'Space')
+  await sleep(400)
+  await speak(500)
+  await becomes()
+  eq('a recording goes on while the draft becomes a chat', document.documentElement.dataset.lw, 'recording')
+  await speak(500)
+  key('keyup', 'Space')
+  await landed1()
+  eq('...and lands in it', text(), 'and also add a test')
+})
+await run('countdown across the first send', { autoSend: true, autoSendDelaySec: 2 }, async () => {
+  await fresh()
+  setText('typed first message', 19)
+  enter()
+  env.texts = ['and also add a test']
+  await dictate()
+  await landed1()
+  await becomes()
+  env.busy = {}
+  await until(() => env.sent.length, 4000)
+  eq('a countdown moves to the new chat', env.sent, [['rN', 'and also add a test']])
+})
+for (const [name, busy] of [['idle', {}], ['already replying', { rB: true }]])
+  await run('older chat after a send', HF, async () => {
+    env.busy = busy
+    await fresh()
+    await begin()
+    await say('Fix the login bug')
+    enter()
+    await goChat('rB', 'sB')
+    eq(`clicking an older chat (${name}) still stops hands-free`, state(), null)
   })
 
 done()

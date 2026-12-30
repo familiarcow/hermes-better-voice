@@ -208,7 +208,7 @@ has('stop marks THIS session\'s pending takes as never sent and cancels their co
 eq('wiring: hfStop never sends directly (a sending stop goes through the countdown: busy wait, away rules)', /const hfStop = [\s\S]*?\n {4}\}\n/.exec(orig)?.[0].match(/sendNow|sendAway|submit/) || null, null)
 has('a chat switch stops hands-free; scheduled sends keep going to their own chat', /if \(why !== 'switch'\) \{/)
 has('switch check runs on every chat change', /hfCheckChat\(now\)/)
-has('the fresh draft that its own send turned into a chat is the same conversation (only that chat: now busy with it)', /!hf\.chat\.stored && !hf\.chat\.addr && hf\.sentFromDraft && hf\.sentAt && Date\.now\(\) - hf\.sentAt < 10_000 && !!now\.addr && busyFor\(now\.addr\)/)
+has('a fresh draft that a send turned into a chat is the same conversation (only that chat: replying now, and not before the send)', /if \(!busyFor\(now\.addr\) \|\| draftSent\.busy\[now\.addr\]\) return/)
 has('review: a draft countdown moves with the draft when it becomes a chat', /a send already counting down for the draft moves with it[\s\S]{0,600}startCountdown\(cd\.target, now\.addr, now\.stored, carrier/)
 has('review: only the current session\'s send in its own chat counts as hands-free\'s send', /if \(cd\.hf && cd\.hfSession === hf\.session && hf\.on && sameChat\(cd, hf\.chat\)\) hfSent\(cd\)/)
 has('review: a resumed send keeps its owner and draft guard', /startCountdown\(t\.target, t\.addr, t\.stored, hfCdCarrier\(t\), \{ delay: hfDelay\(t\), hf: true, why \}\)/)
