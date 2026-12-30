@@ -1022,6 +1022,7 @@ class Take:
         self.language, self.prompt, self.model = language, prompt, model
         self.ext_path = ext_path          # stock transcribe(file) path: decode this file, never delete it
         self.pcm = bytearray()
+        self.received = 0                 # bytes of audio this take ended with (pcm is cleared after the final pass)
         self.state = 'recording'
         self.partial = ''
         self.moon = ''
@@ -1050,7 +1051,12 @@ class Take:
 
     # ---- recording ----
     def have(self):
-        return len(self.pcm)
+        return max(self.received, len(self.pcm))
+
+    @property
+    def full(self):
+        """At the length cap: anything sent after this is dropped."""
+        return self.have() >= MAX_TAKE_BYTES
 
     def add_audio(self, chunk, offset=None):
         """Append audio. offset = where chunk starts in the take (uploads can repeat or overlap): what is already here
@@ -1062,14 +1068,16 @@ class Take:
             if offset is not None:
                 have = len(self.pcm)
                 if offset > have:
-                    return 'gap'
+                    return 'ok' if self.full else 'gap'  # full: the client is past the cap, nothing is missing
                 chunk = chunk[have - offset:]
                 chunk = chunk[: len(chunk) // 2 * 2]
                 if not chunk:
                     return 'ok'
             room = chunk[: max(0, MAX_TAKE_BYTES - len(self.pcm))]
+            if not room:
+                return 'ok'
             self.pcm += room
-            if self.vad is not None and room:
+            if self.vad is not None:
                 try:
                     for a, b, forced in self.vad.feed(room):
                         if self.stream:
@@ -1082,7 +1090,7 @@ class Take:
             w = self.worker
             if w is not None and self.live:
                 try:
-                    w.send(b'A', bytes(chunk))
+                    w.send(b'A', bytes(room))
                 except Exception:
                     self.live = False
                     self.worker = None
@@ -1134,6 +1142,7 @@ class Take:
                 return
             if auto and time.monotonic() - self.last_io <= AUTO_END_S:
                 return  # audio arrived since the sweeper looked
+            self.received = len(self.pcm)
             self.state = 'queued'
             w, self.worker = self.worker, None
         if w is not None:
@@ -1190,6 +1199,8 @@ class Take:
 
     def info(self):
         d = {'take_id': self.id, 'state': self.state, 'partial': self.partial, 'live': bool(self.live and self.state == 'recording')}
+        if self.full:
+            d['full'] = True
         if self.state in ('recording', 'queued', 'finalizing'):
             c = self.confirmed()
             if c:

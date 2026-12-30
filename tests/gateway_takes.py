@@ -171,6 +171,27 @@ def overlap():
 
 section(overlap)
 
+# ---- the length cap ----
+def cap():
+    real, m.MAX_TAKE_BYTES = m.MAX_TAKE_BYTES, 2 * len(S1)
+    try:
+        new('long')
+        r = audio('long', S1)
+        check('below the cap: no full flag', 'full' not in r.json(), r.text)
+        r = audio('long', S1 * 2, len(S1))
+        check('reaching the cap -> full: true', r.status_code == 200 and r.json().get('full') is True and r.json()['have'] == 2 * len(S1), r.text)
+        r = audio('long', S1, 3 * len(S1))
+        check('audio past the cap is accepted as full, not a gap', r.status_code == 200 and r.json().get('full') is True, r.text)
+        r = end('long', 4 * len(S1))
+        check('/end is accepted when full', r.status_code == 200 and r.json().get('full') is True, r.text)
+        j = settled('long')
+        check('the audio up to the cap is transcribed, still marked full', j['state'] == 'done' and j['text'] == f'{2 * len(S1)} bytes' and j.get('full') is True, j)
+    finally:
+        m.MAX_TAKE_BYTES = real
+
+
+section(cap)
+
 # ---- end ----
 e.shutdown()
 print('ALL PASS' if ok else 'SOME FAILED')

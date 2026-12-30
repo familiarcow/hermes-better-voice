@@ -122,6 +122,8 @@ async def audio(take_id: str, request: Request, offset: int = 0):
     if got == 'not_recording':  # it ended while this chunk was uploading
         return _bad('not_recording', 409, state=t.state, have=t.have())
     r = {'have': t.have(), 'partial': t.partial, 'live': bool(t.live)}
+    if t.full:
+        r['full'] = True  # length cap reached: the rest is dropped, /end finishes with what is here
     c = t.confirmed() if hasattr(t, 'confirmed') else ''
     if c:
         r['confirmed'] = c  # live corrections: final-engine text of the stretches decoded so far
@@ -137,7 +139,7 @@ async def end(take_id: str, request: Request):
         return _bad('unknown_take', 404)
     b = await _json(request)
     total = b.get('total_bytes')
-    if isinstance(total, int) and t.state == 'recording' and total > t.have():
+    if isinstance(total, int) and t.state == 'recording' and total > t.have() and not t.full:
         return _bad('missing_bytes', 409, have=t.have())
     await asyncio.to_thread(t.end)
     return t.info()
