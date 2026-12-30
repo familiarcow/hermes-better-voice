@@ -272,6 +272,17 @@ def read_manifest(rt):
         return {}
 
 
+def engines_dir(home, root):
+    """Where the engines (venvs + model weights) are: this profile's runtime dir if setup ran here, else the one under
+    the Hermes root. Engines are code and public model files, not profile data, so every profile can use one install."""
+    rt = runtime_dir(home)
+    if not has_engines(rt):
+        other = runtime_dir(root)
+        if other != rt and has_engines(other):
+            return other
+    return rt
+
+
 SHARED_RUN = 'run'              # runtime_dir(<Hermes root>)/run: the shared speech engine's socket dir (shared_engine.py)
 
 

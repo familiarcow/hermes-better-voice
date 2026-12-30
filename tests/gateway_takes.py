@@ -330,6 +330,35 @@ def voice_message():
 
 section(voice_message)
 
+# ---- provider availability in a second profile ----
+def second_profile():
+    import hermes_constants as hc
+    prov = load('bv_gw_provider', P / 'provider.py')
+    bk = m._backends()
+    root, home = TMP / 'root', TMP / 'root' / 'profiles' / 'b'
+    home.mkdir(parents=True)
+    py = bk.venv_python(root / 'live-whisper', 'venv-mlx')
+    py.parent.mkdir(parents=True)
+    py.write_text('')
+    (root / 'live-whisper' / 'backends.json').write_text(json.dumps({'installed': {'mlx-whisper': {'kind': 'final'}}}))
+    p = prov.LiveWhisperProvider(None)
+    pbk = p._backends()
+    real = hc.get_hermes_home, hc.get_default_hermes_root, m._home, m._root, pbk.model_installed
+    hc.get_hermes_home, hc.get_default_hermes_root = (lambda: home), (lambda: root)
+    m._home, m._root = (lambda: home.resolve()), (lambda: root.resolve())
+    pbk.model_installed = lambda rt, kind, name, model: name == 'mlx-whisper'
+    try:
+        check('provider and engine look in the same place: the root install', p._runtime() == m._ert() == (root / 'live-whisper').resolve(),
+              f'{p._runtime()} {m._ert()}')
+        check('a profile without its own install is available', p._any_installed('final'))
+        (home / 'better-voice' / 'venv').mkdir(parents=True)
+        check("a profile's own install wins", p._runtime() == m._ert() == (home / 'better-voice').resolve(), str(p._runtime()))
+    finally:
+        hc.get_hermes_home, hc.get_default_hermes_root, m._home, m._root, pbk.model_installed = real
+
+
+section(second_profile)
+
 # ---- end ----
 e.shutdown()
 print('ALL PASS' if ok else 'SOME FAILED')

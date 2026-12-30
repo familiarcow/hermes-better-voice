@@ -211,17 +211,7 @@ def _ert():
     """Where the engines are installed (venvs + model weights): this profile's runtime dir if setup ran here, else the
     one under the Hermes root. Engines are code and public model files, not profile data, so a second profile uses the
     machine's install instead of needing its own ~2 GB copy. Profile data (spool, picks, timings) always stays in _rt()."""
-    rt = _rt()
-    bk = _backends()
-    if bk.has_engines(rt):
-        return rt
-    try:
-        root = bk.runtime_dir(_root())
-        if root != rt and bk.has_engines(root):
-            return root
-    except Exception:
-        pass
-    return rt
+    return _backends().engines_dir(_home(), _root())
 
 
 def _pick(kind):
