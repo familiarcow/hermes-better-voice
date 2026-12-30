@@ -79,4 +79,22 @@ await run('send it, pause-send off', { ...HF, hfPauseSend: true, hfPauseSec: 5 }
   eq('...but not a "send it" one', env.sent, [['rA', 'Fix the login bug']])
 })
 
+// ── typing while a message waits for Hermes to finish (T7) ──
+await run('typing while waiting', HF, async () => {
+  await begin()
+  env.busy = { rA: true }
+  await say('Fix the login bug')
+  await hfKey() // stopping sends: waits for the reply in progress
+  await sleep(200)
+  setText('Fix the login bug on', 20)
+  input()
+  env.busy = {}
+  await sleep(1000)
+  eq('a waiting message is not sent mid-edit', env.sent, [])
+  setText('Fix the login bug on Safari', 27)
+  input()
+  await until(() => env.sent.length, 4000)
+  eq('...it goes once you stop typing', env.sent, [['rA', 'Fix the login bug on Safari']])
+})
+
 done()

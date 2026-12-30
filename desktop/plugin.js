@@ -3505,7 +3505,9 @@ export default {
       if (!(el instanceof HTMLElement) || !el.closest(COMPOSER)) return
       const cd = countdowns.get(sendKey(targetOf(el), focusedSid()))
       if (cd) {
-        cd.left = cd.total ?? P().autoSendDelaySec
+        // a send with no pause of its own (stopping hands-free, waiting for a reply to finish) still waits for you to
+        // stop typing
+        cd.left = cd.total = Math.max(cd.total ?? P().autoSendDelaySec, 2)
         cd.waiting = false
       }
     }
