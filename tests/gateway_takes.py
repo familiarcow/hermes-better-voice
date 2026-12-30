@@ -192,6 +192,29 @@ def cap():
 
 section(cap)
 
+# ---- /recover after a failure ----
+def recover_failed():
+    Fake.fail = True
+    recover('retry', S1)
+    j = settled('retry')
+    check('a failing engine -> error', j['state'] == 'error' and j['error'] == 'boom', j)
+    Fake.fail = False
+    recover('retry', S1)
+    j = settled('retry')
+    check('/recover after an error transcribes again', j['state'] == 'done' and j['text'] == f'{len(S1)} bytes', j)
+    n = len(Fake.finished)
+    recover('retry', S1)
+    check('/recover of a done take is idempotent', settled('retry') == j and len(Fake.finished) == n)
+    new('half')
+    audio('half', S1)
+    recover('half', S1 * 2)
+    j = settled('half')
+    check('/recover of a take still recording uses the whole WAV', j['state'] == 'done' and j['text'] == f'{2 * len(S1)} bytes', j)
+    check('spool holds the recovered audio', (e.spool_dir() / 'half.wav').stat().st_size == 2 * len(S1) + 44)
+
+
+section(recover_failed)
+
 # ---- end ----
 e.shutdown()
 print('ALL PASS' if ok else 'SOME FAILED')

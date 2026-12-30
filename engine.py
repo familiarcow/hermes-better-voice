@@ -2203,6 +2203,7 @@ class Engine:
         self.turbo = Turbo(self)
         self.takes = {}
         self.lock = threading.Lock()
+        self.recover_lock = threading.Lock()
         self.stop = threading.Event()
         threading.Thread(target=self._sweeper, daemon=True, name='better-voice-sweep').start()
         try:
@@ -2288,6 +2289,22 @@ class Engine:
                 self.takes[tid] = t
                 self._warm_up(t if preview else None)
         return t
+
+    def recover(self, take_id, client_id, pcm):
+        """Queue a take uploaded whole. One that is already queued, decoding or done is returned as it is; any other
+        (failed, cancelled, half uploaded) is replaced."""
+        with self.recover_lock:
+            t = self.get(take_id)
+            if t is not None:
+                if t.state in ('queued', 'finalizing', 'done'):
+                    return t
+                t.cancel()
+                self.forget(take_id)
+            t = self.create(take_id, client_id=client_id, preview=False)  # whole take: no live preview to load
+            t.live = False
+            t.pcm = bytearray(pcm)
+            t.end()
+            return t
 
     def _warm_up(self, take=None):
         """Load on demand: a take just started (key down), so load its models while the user talks: the live preview

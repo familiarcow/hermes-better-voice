@@ -198,18 +198,12 @@ async def recover(request: Request, take_id: str = '', client_id: str = ''):
     eng = _engine()
     if len(pcm) > sys.modules['_better_voice_engine'].MAX_TAKE_BYTES:
         return _bad('take_too_long', 413)
-    t = eng.get(take_id)
-    if t is not None and t.state in ('queued', 'finalizing', 'done'):
-        return t.info()
     try:
-        t = eng.create(take_id, client_id=client_id[:64], preview=False)  # whole WAV: no live preview to load
+        t = await asyncio.to_thread(eng.recover, take_id, client_id[:64], pcm)
     except RuntimeError as ex:
         if str(ex) == 'too_many_takes':
             return _bad('too_many_takes', 429)
         raise
-    t.live = False
-    t.pcm = bytearray(pcm)
-    await asyncio.to_thread(t.end)
     return t.info()
 
 
