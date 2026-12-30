@@ -2586,6 +2586,7 @@ export default {
       if (disposed || t.aborted) return
       if (t === S.recording) {
         stopTake('discard')
+        keepEating()
         if (hold) clearTimeout(hold.timer)
         hold = null // the trigger's release now does nothing
         micG = null
@@ -3336,6 +3337,7 @@ export default {
     const discardTakes = target => {
       const mine = takesHere(target)
       if (!mine.length && !(starting && !S.recording)) return false
+      keepEating()
       disarmHold()
       if (hold) {
         clearTimeout(hold.timer)
@@ -4005,6 +4007,7 @@ export default {
       const moved = !sameChat(now, chatSeen)
       chatSeen = now
       hfCheckChat(now)
+      if (moved) keepEating()
       if (moved) {
         disarmHold()
         takeUndo.clear() // ⌘Z never reaches into the chat that was left (nor back into it on return)
@@ -4459,6 +4462,12 @@ export default {
     let capturing = false // the settings page is listening for a new trigger: gestures stand down
     let swallow = null // { button, until }: eat the mouseup/auxclick of a captured or released trigger button
 
+    // a hold key still down after its hold was ended for it (chat switch, Escape): its key repeats stay eaten, or
+    // they flood the composer now on screen with spaces
+    let heldKey = null
+    const keepEating = () => {
+      if (hold && hold.kind === 'key') heldKey = hold.code
+    }
     const releaseHold = () => {
       if (!hold) return
       clearTimeout(hold.timer)
@@ -4514,6 +4523,10 @@ export default {
     const onKeyDown = e => {
       if (capturing) return
       if (hf.speech) stopSpeaking() // any key stops a reply being read out
+      if (heldKey && e.code === heldKey) {
+        if (e.repeat) return eat(e)
+        heldKey = null // pressed anew
+      }
       const ht = P().handsFree ? P().hfTrigger : null
       if (ht && ht.kind === 'key' && e.code === ht.code && !otherMods(e, ht.code) && !e.isComposing) {
         // the start/stop key works anywhere in the window, not only in a composer
@@ -4605,6 +4618,10 @@ export default {
       if (hfKey && e.code === hfKey) {
         hfKey = null
         return eat(e)
+      }
+      if (heldKey && e.code === heldKey) {
+        heldKey = null
+        if (!hold) return eat(e)
       }
       if (!hold || hold.kind !== 'key' || e.code !== hold.code) return
       eat(e)
@@ -4752,10 +4769,21 @@ export default {
       micToggle(target, 'mic')
     }
 
+    // the press was taken away (window blur, pointercancel). Still within the tap time it was neither a tap nor a
+    // hold: nothing starts or stops. Past it, it was a hold: that ends like a release.
+    const onPointerCancel = () => {
+      if (!micG) return
+      const g = micG
+      if (!g.hfStop && Date.now() - g.at >= P().holdDelayMs) return onPointerUp()
+      micG = null
+      if (g.hfStop || g.wasRecording) return
+      if (S.recording) endTake(S.recording, 'cancel')
+      else if (starting) discardWanted = true
+    }
     const onBlur = () => {
       hfMod = null
       releaseHold()
-      if (micG) onPointerUp()
+      onPointerCancel()
     }
 
     const opts = { capture: true }
@@ -4768,7 +4796,7 @@ export default {
     ctx.addEventListener(window, 'keyup', onKeyUp, opts)
     ctx.addEventListener(window, 'pointerdown', onPointerDown, opts)
     ctx.addEventListener(window, 'pointerup', onPointerUp, opts)
-    ctx.addEventListener(window, 'pointercancel', onPointerUp, opts)
+    ctx.addEventListener(window, 'pointercancel', onPointerCancel, opts)
     ctx.addEventListener(window, 'click', onClick, opts)
     ctx.addEventListener(window, DICTATION_EVENT, onDictationRequest, opts)
     // a voice menu / the fan may be opening: give Better Voice's rows to it (kickMenus)

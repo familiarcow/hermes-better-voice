@@ -147,4 +147,38 @@ await run('Escape after a new PTT take', HF_KEY, async () => {
   eq('...the one after exits', state(), null)
 })
 
+// ── a hold or press that is taken away ──
+await run('chat switch with Space down', {}, async () => {
+  key('keydown', 'Space')
+  await sleep(400)
+  await goChat('rB', 'sB')
+  const rep = key('keydown', 'Space', { repeat: true })
+  const up = key('keyup', 'Space')
+  const next = key('keydown', 'Space', { repeat: true })
+  eq('switching chats while holding Space: its repeats never type into the new chat', [rep.defaultPrevented, up.defaultPrevented, next.defaultPrevented], [true, true, false])
+})
+for (const [name, cancel] of [['blur', () => window.dispatchEvent(new window.Event('blur'))], ['pointercancel', () => fire(micB, 'pointercancel')]])
+  for (const handsFree of [true, false])
+    await run(name, { handsFree }, async () => {
+      fire(micB, 'pointerdown')
+      await sleep(60)
+      cancel()
+      await sleep(60)
+      eq(`${name} right after pressing the mic starts nothing (hands-free ${handsFree ? 'on' : 'off'})`, state(), null)
+      await sleep(WARM + 200)
+      eq('...and the mic closes', env.mics.size, 0)
+    })
+await run('blur during a mic hold', {}, async () => {
+  fire(micB, 'pointerdown')
+  await sleep(300)
+  await speak(600)
+  window.dispatchEvent(new window.Event('blur'))
+  eq('a mic hold still ends as a take when the window loses focus', await until(() => text()), true)
+})
+await run('mic tap', { handsFree: true }, async () => {
+  await tapMic()
+  await quiet(1500) // the take the tap adopted ends: nobody spoke
+  eq('a tap on the mic still starts hands-free', state(), 'hf')
+})
+
 done()
