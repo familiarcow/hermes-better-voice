@@ -154,7 +154,8 @@ G.__host = {
     insertText: async (id, t) => {
       if (!here(id ?? 'new')) return false
       const base = text().trimEnd()
-      setText(base + (base ? ' ' : '') + t)
+      const now = base + (base ? ' ' : '') + t
+      setText(now, now.length) // Hermes leaves the caret after it
       return true
     },
     submit: (id, t) => here(id) && (env.sent.push([env.chat.a, t]), true)
@@ -245,7 +246,10 @@ export const run = async (name, settings, fn) => {
       return off
     },
     setInterval: (f, ms) => track(setInterval(f, ms), clearInterval),
-    setTimeout: (f, ms) => track(setTimeout(f, ms), clearTimeout),
+    setTimeout: (f, ms) => {
+      const id = track(setTimeout(f, ms), clearTimeout)
+      return () => clearTimeout(id) // Hermes returns a stop function, not an id
+    },
     register() {},
     registerSettingsPage() {},
     onDispose: f => offs.push(f),

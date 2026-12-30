@@ -2572,6 +2572,7 @@ export default {
       const was = countdowns.get(key)
       t.hfHadCd = !!was?.hf // a hands-free send was counting down: resumed if this take comes to nothing
       if (was?.hf) t.hfPrevCd = { owner: was.owner, text: was.mustInclude } // ...for the same chat, with its draft guard
+      if (was?.hf && was.why !== 'pause') t.hfCarry = was.why // you asked for that send ("send it", stopping): this take joins it
       cancelCountdown(key, '') // a new take for this chat restarts auto-send when it lands
       if (!opt.hf) beep('start')
       // pre-roll first, then live audio flows in through onAudio
@@ -3159,6 +3160,7 @@ export default {
         left: delay,
         total: delay,
         hf: !!opt?.hf,
+        why: opt?.why ?? null, // hands-free: 'send' ("send it") | 'stop' (stopping it) | 'pause' (Send after a pause)
         hfSession: opt?.hf ? hf.session : 0,
         waiting: false, // hands-free: due, holding until Hermes finishes its reply (never interrupts it)
         stop: null,
@@ -3379,7 +3381,7 @@ export default {
       for (const t of list) {
         // hands-free takes follow hands-free's own pause; push-to-talk takes the Auto-send setting
         // a push-to-talk take that interrupted a hands-free send continues it
-        const hfT = !!t.hf || (t.hfHadCd && hf.on && sameChat(t, hf.chat))
+        const hfT = !!t.hf || (t.hfHadCd && ((hf.on && sameChat(t, hf.chat)) || !!t.hfCarry))
         if (hfT ? t.hfNoSend : !P().autoSend) continue
         // restored, in-place replacements, other chat: never auto-sent — unless its send was already scheduled
         // when the chat switched (t.away)
@@ -3387,11 +3389,15 @@ export default {
         const delay = hfT ? hfDelay(t) : P().autoSendDelaySec
         const key = sendKey(t.target, t.addr)
         // "Send after a pause" off: only "send it", Enter or stopping hands-free sends (stopping: only text it put there)
-        if (hfT && !delay && !(t.hfStopSend && hfUnsent.has(key))) continue
+        const why = hfT ? hfWhy(t) : null
+        if (hfT && (!why || (why === 'stop' && !hfUnsent.has(key)))) continue
         if (seen.has(key) || queues.has(key) || sending.has(key)) continue
         seen.add(key)
-        if (pendingFor(t.target, t.addr).length) continue // not the last take for this composer
-        startCountdown(t.target, t.addr, t.stored, hfT ? hfCdCarrier(t) : t, hfT ? { delay, hf: true } : undefined)
+        if (pendingFor(t.target, t.addr).length) {
+          if (why && why !== 'pause') hfHandOn(t, why)
+          continue // not the last take for this composer
+        }
+        startCountdown(t.target, t.addr, t.stored, hfT ? hfCdCarrier(t) : t, hfT ? { delay, hf: true, why } : undefined)
       }
     }
 
@@ -3887,7 +3893,7 @@ export default {
               }
             } else if (t.state === 'failed' || t.state === 'empty' || t.state === 'cancelled') {
               if (t.state === 'empty') forScope(t, () => api(`/takes/${t.id}/ack`, { method: 'POST' }).catch(() => {}))
-              if (t.state === 'empty' && t.hf) {
+              if (t.state === 'empty' && (t.hf || t.hfHadCd)) {
                 // "send it" on its own, or the last take before a sending stop: sends what is already in the draft
                 if (t.hfSendNow || t.hfStopSend) justInserted.push(t)
                 else if (!t.hfNoResume) hfResume(t)
@@ -4137,9 +4143,11 @@ export default {
     // the ✕, idle auto-off, errors and pause-send on leave it in the composer.
     // Does a landed take of this kind get sent by itself? (push-to-talk: Auto-send; hands-free: its pause, "send it"
     // or a sending stop)
-    const autoOn = t => (t.hf ? !t.hfNoSend && (!!P().hfPauseSend || !!t.hfSendNow || !!t.hfStopSend) : !!P().autoSend)
+    const autoOn = t => (t.hf ? !t.hfNoSend && !!hfWhy(t) : !!P().autoSend || !!t.hfCarry)
+    // why it gets sent. hfCarry: a send you asked for that this take interrupted; it goes once this take lands
+    const hfWhy = t => (t.hfSendNow ? 'send' : t.hfStopSend ? 'stop' : t.hfCarry || (P().hfPauseSend ? 'pause' : null))
     // a landed hands-free take's countdown: "send it" 1 s, a sending stop at once, else the pause (0 = no pause send)
-    const hfDelay = t => (t.hfSendNow ? 1 : t.hfStopSend ? 0 : P().hfPauseSend ? P().hfPauseSec : 0)
+    const hfDelay = t => ({ send: 1, pause: P().hfPauseSec })[hfWhy(t)] ?? 0
     const busyFor = addr => {
       try {
         return addr ? !!host.state.busyBySession.get()?.[addr] : !!host.state.busy.get()
@@ -4252,11 +4260,20 @@ export default {
     }
     // a hands-free take came to nothing (a cough, "thank you"…): a send it interrupted counts down again
     const hfResume = t => {
-      if (!t.hfHadCd || !hf.on || (t.hf && t.hfSession !== hf.session) || !P().hfPauseSend) return
-      if (!sameChat(t, hf.chat)) return
+      if (!t.hfHadCd || t.hfNoSend) return
+      const why = t.hfCarry || 'pause'
+      if (why === 'pause' && (!hf.on || (t.hf && t.hfSession !== hf.session) || !P().hfPauseSend || !sameChat(t, hf.chat))) return
       const key = sendKey(t.target, t.addr)
-      if (countdowns.has(key) || pendingFor(t.target, t.addr).length) return
-      startCountdown(t.target, t.addr, t.stored, hfCdCarrier(t), { delay: P().hfPauseSec, hf: true })
+      if (countdowns.has(key)) return
+      if (pendingFor(t.target, t.addr).length) return why === 'pause' ? undefined : hfHandOn(t, why)
+      startCountdown(t.target, t.addr, t.stored, hfCdCarrier(t), { delay: hfDelay(t), hf: true, why })
+    }
+    // a send you asked for, with later takes for the same message still landing: the last of them sends it
+    const hfHandOn = (t, why) => {
+      const last = pendingFor(t.target, t.addr).reduce((a, b) => (b.seq > a.seq ? b : a))
+      last.hfHadCd = true
+      last.hfCarry = last.hfCarry || why
+      last.hfPrevCd = last.hfPrevCd || t.hfPrevCd || { owner: t.owner ?? null, text: t.text }
     }
     // what a resumed / "send it"-only countdown carries: the interrupted send's owner and draft guard
     const hfCdCarrier = t => ({ owner: t.hfPrevCd?.owner ?? t.owner ?? null, text: t.text || t.hfPrevCd?.text || t.hfStopText || '' })
@@ -4352,11 +4369,14 @@ export default {
         if (t && t.hf) stopTake('hf-stop') // a cough-only take is dropped there and still triggers the send
         const pend = pendingFor(hf.target, hf.chat.addr).length
         if (!pend && !countdowns.has(key) && hfUnsent.has(key) && sameChat(hf.chat, chatNow()))
-          startCountdown(hf.target, hf.chat.addr, hf.chat.stored, { owner: ownerNow(), text: stopText }, { delay: 0, hf: true })
+          startCountdown(hf.target, hf.chat.addr, hf.chat.stored, { owner: ownerNow(), text: stopText }, { delay: 0, hf: true, why: 'stop' })
       } else if (why !== 'switch') {
         // stopped without sending: what is unsent stays in the composer (decision 4). A chat switch instead keeps
         // the sends already scheduled for that chat, and its recording take is discarded by the switch rule.
-        for (const x of S.takes) if (x.hf && x.hfSession === ended) x.hfNoSend = true
+        for (const x of S.takes) {
+          if (x.hf && x.hfSession === ended) x.hfNoSend = true
+          if (sameChat(x, hf.chat)) x.hfCarry = null
+        }
         for (const cd of [...countdowns.values()]) if (cd.hf && sameChat(cd, hf.chat)) cancelCountdown(cd.key)
         if (t && t.hf) stopTake('hf-stop')
       }
@@ -4389,7 +4409,7 @@ export default {
           const carrier = { owner: ownerNow(), text: cd.mustInclude }
           countdowns.delete(cd.key)
           cd.stop?.()
-          startCountdown(cd.target, now.addr, now.stored, carrier, { delay: left, hf: true })
+          startCountdown(cd.target, now.addr, now.stored, carrier, { delay: left, hf: true, why: cd.why })
         }
         hf.chat = now
         hf.sentFromDraft = false
@@ -5432,6 +5452,7 @@ export default {
       if (!sameTrigger(prev.trigger, next.trigger) || !sameOptTrigger(prev.trigger2, next.trigger2)) disarmHold()
       if (prev.duckOthers && !next.duckOthers) duck.stop() // turned off mid-take: put the volume back now
       if (prev.autoSend && !next.autoSend) for (const cd of [...countdowns.values()]) if (!cd.hf) cancelCountdown(cd.key)
+      if (prev.hfPauseSend && !next.hfPauseSend) for (const cd of [...countdowns.values()]) if (cd.why === 'pause') cancelCountdown(cd.key)
       if (next.autoSendDelaySec < prev.autoSendDelaySec)
         for (const cd of countdowns.values()) if (!cd.hf) cd.left = Math.min(cd.left, next.autoSendDelaySec)
       if (prev.handsFree && !next.handsFree) hfStop('settings') // turned off in Settings: never sends

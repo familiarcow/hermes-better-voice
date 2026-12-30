@@ -111,6 +111,7 @@ const cut = (name, indent = 4) => {
 const hfStopSrc = cut('hfStop')
 const afterInsertsSrc = cut('afterInserts')
 const startCountdownSrc = cut('startCountdown')
+const hfHandOnSrc = cut('hfHandOn')
 const oneLine = name => {
   const hit = new RegExp(`\\n {4}const ${name} = .*\\n`).exec(orig)
   if (!hit) throw new Error(`cannot find ${name}`)
@@ -194,9 +195,11 @@ function world({ prefs = OFF, focused = A, takes = [], unsent = true, busy = fal
     let hfNote = null
     let justInserted = w.justInserted
     ${oneLine('autoOn')}
+    ${oneLine('hfWhy')}
     ${oneLine('hfDelay')}
     const realStart = (() => { ${startCountdownSrc}; return startCountdown })()
     const startCountdown = (...a) => { w.started.push({ key: env.sendKey(a[0], a[1]), delay: a[4]?.delay, text: a[3]?.text }); return realStart(...a) }
+    ${hfHandOnSrc}
     ${hfStopSrc}
     ${afterInsertsSrc}
     return {

@@ -169,7 +169,7 @@ has('chat switch no longer cancels countdowns of the old chat', /otherwise it ke
 eq('wiring: no countdown cancel on !maySend', /if \(!maySend\(cd, now\)\) cancelCountdown/.test(orig), false)
 has('switch keeps a transcribing take armed only when auto-send is on', /t\.away = autoOn\(t\) && !t\.restored && !t\.edited/)
 // (hands-free) push-to-talk takes still follow the Auto-send setting; hands-free takes their own pause
-has('autoOn: push-to-talk = Auto-send', /const autoOn = t => \(t\.hf \? [^:]+: !!P\(\)\.autoSend\)/)
+has('autoOn: push-to-talk = Auto-send', /const autoOn = t => \(t\.hf \? [^:]+: !!P\(\)\.autoSend \|\| !!t\.hfCarry\)/)
 has('armed away takes are auto-sent when they land', /t\.restored \|\| t\.edited \|\| \(t\.detached && !t\.away\)\) continue/)
 has('unmounted away take parks on its countdown', /if \(t\.away && autoOn\(t\) && !sameChat\(t, chatNow\(\)\)\) \{[\s\S]{0,300}parkAway\(t\)/)
 has('cancel while away: ✕ cancels the countdown', /awayRow\('away-' \+ cd\.key, cd, [\s\S]{0,80}\(\) => cancelCountdown\(cd\.key\)\)/)
