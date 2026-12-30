@@ -439,6 +439,69 @@ export function insertedSpan(before, after, at) {
   return end > start ? [start, end] : null
 }
 
+// ── the composer's editor as plain text, the way Hermes reads it (rich-editor.ts composerPlainText): text, <br> = a
+// newline, a chip = its ref text, a line's own <div>/<p> ends with a newline. Offsets into it survive re-renders. ──
+// → [{ n: node, text, end?: true for a block's closing newline }]
+export function editorSegs(box) {
+  const out = []
+  const walk = n => {
+    if (n.nodeType === 3) return void (n.nodeValue && out.push({ n, text: n.nodeValue }))
+    if (n.nodeType !== 1) return
+    const ref = n !== box && n.dataset?.refText
+    if (ref) return void out.push({ n, text: ref })
+    if (n.tagName === 'BR') return void out.push({ n, text: '\n' })
+    const had = out.length
+    n.childNodes.forEach(walk)
+    if (n !== box && (n.tagName === 'DIV' || n.tagName === 'P') && out.length > had) out.push({ n, text: '\n', end: true })
+  }
+  walk(box)
+  // only the placeholder <br> that keeps an empty editor's height: empty
+  return out.length === 1 && out[0].n.tagName === 'BR' && box.childNodes.length === 1 ? [] : out
+}
+export const editorText = box => editorSegs(box).map(s => s.text).join('')
+// a DOM position (node, o) as an offset into that text
+export function editorOffset(box, node, o) {
+  const child = node.nodeType === 1 ? node.childNodes[o] : null
+  let pos = 0
+  for (const s of editorSegs(box)) {
+    if (s.n === node && !s.end) return pos + (node.nodeType === 3 ? o : 0)
+    const holds = s.n.contains(node)
+    const earlier = !!((child || node).compareDocumentPosition(s.n) & 2) || (!child && s.n !== node && node.contains(s.n)) // 2 = PRECEDING
+    if (s.end ? earlier && !holds : earlier || holds) pos += s.text.length
+  }
+  return pos
+}
+// offsets back to a Range. At a boundary a highlight starts in the node after it, a caret stays in the text before it.
+export function editorRange(box, start, end) {
+  const r = document.createRange()
+  const put = (off, side, next) => {
+    let pos = 0
+    for (const s of editorSegs(box)) {
+      const to = pos + s.text.length
+      if (s.n.nodeType === 3) {
+        if (off < to || (off === to && !next)) return r[`set${side}`](s.n, off - pos)
+      } else if (off <= pos) {
+        if (s.end) return r[`set${side}`](s.n, s.n.childNodes.length)
+        return r[`set${side}Before`](s.n)
+      }
+      pos = to
+    }
+    r[`set${side}`](box, box.childNodes.length)
+  }
+  put(start, 'Start', end > start)
+  put(end, 'End', false)
+  return r
+}
+// A take that is still to land remembers its spot ({ start, end, full }). Another take just replaced old[at.start,
+// at.end) with at.length characters, giving `now`: the spot moves with the text around it. Same spot → after it.
+export function moveSel(sel, old, now, at) {
+  if (!sel || old.slice(0, sel.end) !== sel.full.slice(0, sel.end)) return sel // edited before it since: it no longer applies
+  const by = at.length - (at.end - at.start)
+  if (sel.start >= at.end) return { start: sel.start + by, end: sel.end + by, full: now }
+  if (sel.end <= at.start) return { ...sel, full: now }
+  return { start: at.start + at.length, end: at.start + at.length, full: now } // its highlight was just replaced
+}
+
 // ── ⌘Z (Ctrl+Z off-Mac) right after a take lands removes that whole take ──
 // Hermes's composer owns its undo stack (composer/undo-history.ts) but a plugin append (host.composer.insertText →
 // appendExternalText → paintDraft) banks no undo point, so its ⌘Z skipped the take and undid the edit before it.
@@ -3451,15 +3514,9 @@ export default {
       if (!box || !s || !s.rangeCount) return null
       const r = s.getRangeAt(0)
       if (!box.contains(r.startContainer) || !box.contains(r.endContainer)) return null
-      const off = (node, o) => {
-        const pre = document.createRange()
-        pre.selectNodeContents(box)
-        pre.setEnd(node, o)
-        return pre.toString().length
-      }
-      const full = box.textContent || ''
-      const start = off(r.startContainer, r.startOffset)
-      const end = off(r.endContainer, r.endOffset)
+      const full = editorText(box)
+      const start = editorOffset(box, r.startContainer, r.startOffset)
+      const end = r.collapsed ? start : editorOffset(box, r.endContainer, r.endOffset)
       return full ? { start, end, full } : null
     }
     ctx.addEventListener(document, 'selectionchange', () => {
@@ -3480,32 +3537,11 @@ export default {
         if (live) return live
         // focus already left the editor (e.g. the mic button was clicked): use the last spot seen there if it still matches
         const box = composerBox(target)
-        if (lastSel && box && lastSel.target === target && Date.now() - lastSel.at < 120000 && (box.textContent || '') === lastSel.sel.full) return lastSel.sel
+        if (lastSel && box && lastSel.target === target && Date.now() - lastSel.at < 120000 && editorText(box) === lastSel.sel.full) return lastSel.sel
         return null
       } catch {
         return null
       }
-    }
-    const rangeAt = (box, start, end) => {
-      const w = document.createTreeWalker(box, NodeFilter.SHOW_TEXT)
-      const r = document.createRange()
-      let pos = 0
-      let a = false
-      let b = false
-      for (let n = w.nextNode(); n; n = w.nextNode()) {
-        const len = n.nodeValue.length
-        if (!a && start <= pos + len) {
-          r.setStart(n, start - pos)
-          a = true
-        }
-        if (a && end <= pos + len) {
-          r.setEnd(n, end - pos)
-          b = true
-          break
-        }
-        pos += len
-      }
-      return a && b ? r : null
     }
     // true when the text went in at the saved spot; false = use the normal append-at-end insert
     const placeAtSelection = t => {
@@ -3515,7 +3551,7 @@ export default {
         if (!surfaceShowsChat(t.target, t.addr, t.stored)) return false
         const box = composerBox(t.target)
         if (!box) return false
-        const full = box.textContent || ''
+        const full = editorText(box)
         const replacing = sel.end > sel.start
         if (!replacing && sel.start >= sel.full.length) return false // caret at the very end: the normal insert already does this
         // the text around the spot must be what it was (typing elsewhere is fine)
@@ -3532,8 +3568,7 @@ export default {
         }
         if (before && !/\s$/.test(before)) text = ' ' + text
         if (after && !/^[\s.,;:!?)]/.test(after)) text += ' '
-        const r = rangeAt(box, sel.start, sel.end)
-        if (!r) return false
+        const r = editorRange(box, sel.start, sel.end)
         box.focus()
         const s = window.getSelection()
         s.removeAllRanges()
@@ -3541,6 +3576,11 @@ export default {
         if (!document.execCommand('insertText', false, text)) return false
         t.landAt = { start: sel.start, length: text.length, text }
         t.edited = replacing
+        // takes still to land in this composer remember spots in the text as it was: move them along
+        const now = editorText(box)
+        for (const x of S.takes)
+          if (x !== t && x.sel && x.target === t.target && (x.addr ?? null) === (t.addr ?? null) && PENDING.has(x.state))
+            x.sel = moveSel(x.sel, full, now, { start: sel.start, end: sel.end, length: text.length })
         return true
       } catch {
         return false
@@ -3598,8 +3638,8 @@ export default {
           if (!String(before || '').trim()) return
           const box = composerBox(target)
           if (!box) return
-          const span = insertedSpan(before, box.textContent || '', at)
-          const r = span && rangeAt(box, span[0], span[1])
+          const span = insertedSpan(before, editorText(box), at)
+          const r = span && editorRange(box, span[0], span[1])
           if (r) glow(r)
         } catch {
           /* purely cosmetic */
@@ -3764,7 +3804,10 @@ export default {
       let ok = false
       let before = null // editor text before the insert, for the landing glow
       try {
-        if (animOn() && canHighlight()) before = composerBox(t.target)?.textContent ?? null
+        if (animOn() && canHighlight()) {
+          const box = composerBox(t.target)
+          before = box ? editorText(box) : null
+        }
       } catch {
         before = null
       }
