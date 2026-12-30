@@ -2193,15 +2193,19 @@ class Turbo:
             self._retire(take.route)
             take.fin_at = time.monotonic()
             self.cur = take
-            take.state = 'finalizing'
+            with take.lock:
+                if take.state == 'cancelled':
+                    continue
+                take.state = 'finalizing'
             try:
                 text = self._decode(take)
                 self._record(take, True)
-                if take.state == 'cancelled':
-                    continue
-                take.text = text
-                take.source = 'turbo'
-                take.state = 'done'
+                with take.lock:
+                    if take.state == 'cancelled':
+                        continue
+                    take.text = text
+                    take.source = 'turbo'
+                    take.state = 'done'
             except Exception as ex:
                 if take.state == 'cancelled':
                     continue
@@ -2209,13 +2213,16 @@ class Turbo:
                              take.id, take.engine, take.model, ex, exc_info=True)
                 err = 'timeout' if isinstance(ex, TimeoutError) else (str(ex) or 'transcription_failed')
                 fallback = (take.moon or take.partial or '').strip()
-                if fallback and take.ext_path is None:
-                    take.text, take.source, take.state = fallback, 'preview', 'done'
-                    if err in ('timeout', 'busy'):
-                        take.error = err  # done with preview text, but say why turbo did not run
-                else:
-                    take.error = err
-                    take.state = 'error'
+                with take.lock:
+                    if take.state == 'cancelled':
+                        continue
+                    if fallback and take.ext_path is None:
+                        take.text, take.source, take.state = fallback, 'preview', 'done'
+                        if err in ('timeout', 'busy'):
+                            take.error = err  # done with preview text, but say why turbo did not run
+                    else:
+                        take.error = err
+                        take.state = 'error'
             finally:
                 with take.lock:
                     take.pcm.clear()
@@ -2411,7 +2418,11 @@ class Engine:
         t = Take(self, f'file-{uuid.uuid4().hex[:12]}', language=language, prompt=prompt, model=model, ext_path=str(path))
         t.state = 'recording'
         t.end()
-        t.done.wait(timeout)
+        if not t.done.wait(timeout):
+            with t.lock:
+                if t.state not in ('done', 'error'):  # else it finished just now
+                    t.error = 'timeout'
+                    t.cancel()  # skipped if still queued; a decode already running ends on its own, its text is dropped
         return t
 
     def health(self):

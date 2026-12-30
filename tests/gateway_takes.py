@@ -359,6 +359,27 @@ def second_profile():
 
 section(second_profile)
 
+# ---- file transcription that times out ----
+def file_timeout():
+    f = TMP / 'file.wav'
+    f.write_bytes(wav(S1))
+    gate = Fake.gate = threading.Event()
+    Fake.finished.clear()
+    a = e.transcribe_file(str(f), timeout=0.5)          # decoding when it times out
+    b = e.transcribe_file(str(f), timeout=0.2)          # still queued behind it
+    check('a timed-out file take is cancelled, with the reason', a.state == b.state == 'cancelled' and a.error == b.error == 'timeout',
+          f'{a.state} {a.error} {b.state} {b.error}')
+    Fake.gate = None
+    gate.set()
+    t = e.transcribe_file(str(f), timeout=10)
+    check('the queue goes on with the next file', t.state == 'done' and t.text == f'{len(S1)} bytes', f'{t.state} {t.error}')
+    check('the running decode did not overwrite the cancel', a.state == 'cancelled' and a.text == '' and a.error == 'timeout', f'{a.state} {a.text}')
+    check('the queued one was never decoded', b.id not in Fake.finished)
+    check('the source file is never deleted', f.exists())
+
+
+section(file_timeout)
+
 # ---- end ----
 e.shutdown()
 print('ALL PASS' if ok else 'SOME FAILED')
