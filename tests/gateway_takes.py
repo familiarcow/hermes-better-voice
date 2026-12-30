@@ -258,6 +258,36 @@ def gap():
 
 section(gap)
 
+# ---- a preview worker that answers too late ----
+def late_preview():
+    def worker():
+        w = m.Worker('moonshine', 'small')
+        w.proc = types.SimpleNamespace(stdin=types.SimpleNamespace(write=lambda b: len(b), close=lambda: None), poll=lambda: None,
+                                       terminate=lambda: None, wait=lambda timeout=None: 0, stdout=[])
+        w.ready.set()
+        e.pool.workers.append(w)
+        return w
+    real, m.FLUSH_TIMEOUT_S = getattr(m, 'FLUSH_TIMEOUT_S', 3), 0.2
+    try:
+        w, a = worker(), m.Take(e, 'late-a')
+        a.partial = 'words so far'
+        w.begin(a)
+        a._flush(w)
+        check('flush timeout: the worker is dropped, not reused', w not in e.pool.workers and w.proc is None)
+        check('flush timeout: the take keeps its partial text', a.moon == 'words so far', a.moon)
+        w, a = worker(), m.Take(e, 'late-b')
+        w.begin(a)
+        w.final_text = 'all words'
+        w.final_ev.set()
+        a._flush(w)
+        check('a worker that answers in time is reused', w in e.pool.workers and w.take is None and not w.dead and a.moon == 'all words')
+    finally:
+        m.FLUSH_TIMEOUT_S = real
+        e.pool.workers.clear()
+
+
+section(late_preview)
+
 # ---- end ----
 e.shutdown()
 print('ALL PASS' if ok else 'SOME FAILED')

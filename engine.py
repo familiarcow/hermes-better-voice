@@ -53,6 +53,7 @@ AUTO_END_S = 60                       # ...and after this long with no audio (cl
 RESULT_TTL_S = 21600                  # unacked finished results kept this long (6 h: orphan recovery window)
 SPOOL_TTL_S = 86400
 START_TIMEOUT_S = 20.0
+FLUSH_TIMEOUT_S = 3                   # preview worker's final text at end-of-audio; later than this -> drop the worker
 TURBO_SLOT_TIMEOUT_S = 180
 # Per-take decode cap: max(TURBO_CAP_MIN_S, TURBO_CAP_MULT * audio_seconds + TURBO_CAP_PAD_S).
 # Module constants so tests can shrink them instead of waiting minutes.
@@ -907,13 +908,16 @@ class Worker:
         self.send(b'B')
 
     def flush(self):
-        """End-of-audio: ask Moonshine for its final text. Returns it ('' on failure)."""
+        """End-of-audio: ask the worker for its final text. Returns it ('' on failure). A worker that does not answer in
+        time is marked dead: its late answer must never reach the next take."""
         try:
             self.send(b'E')
-            self.final_ev.wait(3)
-            return self.final_text or ''
+            if self.final_ev.wait(FLUSH_TIMEOUT_S):
+                return self.final_text or ''
         except Exception:
-            return ''
+            pass
+        self.dead = True
+        return ''
 
     def kill(self):
         proc, self.proc = self.proc, None
