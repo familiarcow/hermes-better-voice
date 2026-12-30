@@ -116,13 +116,11 @@ async def audio(take_id: str, request: Request, offset: int = 0):
         return _bad('chunk_too_large', 413, limit=MAX_CHUNK, have=t.have())  # send it in slices of at most `limit`
     if data is None:
         return _bad('bad_audio')
-    have = t.have()
-    if offset > have:
-        return _bad('gap', 409, have=have)
-    chunk = data[have - offset:] if offset < have else data
-    chunk = chunk[: len(chunk) // 2 * 2]
-    if chunk:
-        await asyncio.to_thread(t.add_audio, chunk)
+    got = await asyncio.to_thread(t.add_audio, data, offset)  # offset is checked under the take's lock
+    if got == 'gap':
+        return _bad('gap', 409, have=t.have())
+    if got == 'not_recording':  # it ended while this chunk was uploading
+        return _bad('not_recording', 409, state=t.state, have=t.have())
     r = {'have': t.have(), 'partial': t.partial, 'live': bool(t.live)}
     c = t.confirmed() if hasattr(t, 'confirmed') else ''
     if c:

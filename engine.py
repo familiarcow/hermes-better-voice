@@ -1052,11 +1052,21 @@ class Take:
     def have(self):
         return len(self.pcm)
 
-    def add_audio(self, chunk):
+    def add_audio(self, chunk, offset=None):
+        """Append audio. offset = where chunk starts in the take (uploads can repeat or overlap): what is already here
+        is skipped. Returns 'ok', 'gap' (offset is past the end; nothing added) or 'not_recording'."""
         with self.lock:
             if self.state != 'recording':
-                return
+                return 'not_recording'
             self.last_io = time.monotonic()
+            if offset is not None:
+                have = len(self.pcm)
+                if offset > have:
+                    return 'gap'
+                chunk = chunk[have - offset:]
+                chunk = chunk[: len(chunk) // 2 * 2]
+                if not chunk:
+                    return 'ok'
             room = chunk[: max(0, MAX_TAKE_BYTES - len(self.pcm))]
             self.pcm += room
             if self.vad is not None and room:
@@ -1080,6 +1090,7 @@ class Take:
                 self.attaching = True
                 self.next_attach = time.monotonic() + 0.5
                 threading.Thread(target=self._attach, daemon=True).start()
+            return 'ok'
 
     def _attach(self):
         w = None

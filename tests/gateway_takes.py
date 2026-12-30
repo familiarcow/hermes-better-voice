@@ -142,6 +142,35 @@ def oversize():
 
 section(oversize)
 
+# ---- overlapping uploads of the same bytes ----
+def overlap():
+    new('dup')
+    t = e.get('dup')
+    held, release, out = threading.Event(), threading.Event(), []
+
+    def hold():
+        with t.lock:
+            held.set()
+            release.wait(10)
+    threading.Thread(target=hold, daemon=True).start()
+    held.wait(5)
+    ths = [threading.Thread(target=lambda: out.append(TestClient(app).post('/takes/dup/audio?offset=0', files={'file': ('a', S1)})))
+           for _ in range(2)]
+    [x.start() for x in ths]
+    time.sleep(0.5)
+    release.set()
+    [x.join(10) for x in ths]
+    check('two overlapping POSTs with the same offset add the audio once', bytes(t.pcm) == S1 and [r.status_code for r in out] == [200, 200],
+          f'{len(t.pcm)} {[r.text for r in out]}')
+    r = audio('dup', S1[8000:] + b'\x01\x00' * 100, 8000)
+    check('a partly overlapping chunk adds only the new part', bytes(t.pcm) == S1 + b'\x01\x00' * 100 and r.json()['have'] == len(S1) + 200, r.text)
+    r = audio('dup', S1, 10 ** 6)
+    check('a gap is still refused', r.status_code == 409 and r.json() == {'error': 'gap', 'have': len(S1) + 200}, r.text)
+    c.delete('/takes/dup')
+
+
+section(overlap)
+
 # ---- end ----
 e.shutdown()
 print('ALL PASS' if ok else 'SOME FAILED')
