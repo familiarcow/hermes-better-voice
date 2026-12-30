@@ -215,6 +215,49 @@ def recover_failed():
 
 section(recover_failed)
 
+# ---- a 60 s upload gap in the middle of a take ----
+def gap():
+    new('gap')
+    audio('gap', S1)
+    go_idle('gap')
+    j = settled('gap')
+    check('sweeper finishes the abandoned take and says so', j['state'] == 'done' and j.get('auto_ended') is True and j.get('have') == len(S1), j)
+    r = audio('gap', S1, len(S1))
+    check('late audio -> 409 not_recording with what it has', r.status_code == 409 and r.json()['error'] == 'not_recording' and r.json()['have'] == len(S1), r.text)
+    r = end('gap', 2 * len(S1))
+    check('/end with more audio than it has -> 409 truncated', r.status_code == 409 and r.json()['error'] == 'truncated'
+          and r.json()['have'] == len(S1) and r.json()['auto_ended'] is True, r.text)
+    check('/end with exactly what it has is accepted', end('gap', len(S1)).status_code == 200)
+    recover('gap', S1 * 2)
+    j = settled('gap')
+    check('/recover with a longer WAV replaces the half take', j['state'] == 'done' and j['text'] == f'{2 * len(S1)} bytes' and 'auto_ended' not in j, j)
+    recover('gap', S1)
+    check('/recover with a shorter WAV does not', settled('gap')['text'] == f'{2 * len(S1)} bytes')
+
+    # ...also while the half is still being decoded
+    Fake.gate = threading.Event()
+    new('gap2')
+    audio('gap2', S1)
+    go_idle('gap2')
+    half = e.get('gap2')
+    t0 = time.monotonic()
+    while half.state != 'finalizing' and time.monotonic() - t0 < 5:
+        time.sleep(0.01)
+    recover('gap2', S1 * 2)
+    Fake.gate.set()
+    Fake.gate = None
+    j = settled('gap2')
+    check('/recover replaces a half take that is still decoding', half.state == 'cancelled' and j['state'] == 'done' and j['text'] == f'{2 * len(S1)} bytes', f'{half.state} {j}')
+
+    new('still-here')
+    t = e.get('still-here')
+    t.end(auto=True)
+    check('the sweeper does not end a take that just got audio', t.state == 'recording')
+    c.delete('/takes/still-here')
+
+
+section(gap)
+
 # ---- end ----
 e.shutdown()
 print('ALL PASS' if ok else 'SOME FAILED')

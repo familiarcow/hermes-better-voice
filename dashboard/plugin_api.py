@@ -139,8 +139,11 @@ async def end(take_id: str, request: Request):
         return _bad('unknown_take', 404)
     b = await _json(request)
     total = b.get('total_bytes')
-    if isinstance(total, int) and t.state == 'recording' and total > t.have() and not t.full:
-        return _bad('missing_bytes', 409, have=t.have())
+    if isinstance(total, int) and total > t.have() and not t.full:
+        if t.state == 'recording':
+            return _bad('missing_bytes', 409, have=t.have())
+        if t.state != 'cancelled':  # ended early (upload gap): its text covers only `have` bytes -> /recover the whole take
+            return _bad('truncated', 409, have=t.have(), state=t.state, auto_ended=t.auto_ended)
     await asyncio.to_thread(t.end)
     return t.info()
 

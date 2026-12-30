@@ -1023,6 +1023,7 @@ class Take:
         self.ext_path = ext_path          # stock transcribe(file) path: decode this file, never delete it
         self.pcm = bytearray()
         self.received = 0                 # bytes of audio this take ended with (pcm is cleared after the final pass)
+        self.auto_ended = False           # the sweeper ended it (uploads stopped): the client may hold more audio
         self.state = 'recording'
         self.partial = ''
         self.moon = ''
@@ -1143,6 +1144,7 @@ class Take:
             if auto and time.monotonic() - self.last_io <= AUTO_END_S:
                 return  # audio arrived since the sweeper looked
             self.received = len(self.pcm)
+            self.auto_ended = auto
             self.state = 'queued'
             w, self.worker = self.worker, None
         if w is not None:
@@ -1155,10 +1157,13 @@ class Take:
             self.done.set()
             return
         if not self.ext_path:
-            try:
-                self.e.spool(self)
-            except Exception:
-                pass  # spool is a recovery aid; the in-memory PCM is still decoded
+            with self.lock:
+                if self.state != 'queued':
+                    return  # cancelled meanwhile: a /recover may already have spooled its replacement under this id
+                try:
+                    self.e.spool(self)
+                except Exception:
+                    pass  # spool is a recovery aid; the in-memory PCM is still decoded
         self.e.turbo.put(self)
 
     def _flush(self, w):
@@ -1201,6 +1206,8 @@ class Take:
         d = {'take_id': self.id, 'state': self.state, 'partial': self.partial, 'live': bool(self.live and self.state == 'recording')}
         if self.full:
             d['full'] = True
+        if self.auto_ended:
+            d.update(auto_ended=True, have=self.have())  # a client holding more than `have` should /recover
         if self.state in ('recording', 'queued', 'finalizing'):
             c = self.confirmed()
             if c:
@@ -2256,6 +2263,7 @@ class Engine:
                     pcm = w.readframes(w.getnframes())
                 t = Take(self, tid, client_id=meta.get('client_id', 'recovered'), language=meta.get('language'))
                 t.pcm = bytearray(pcm)
+                t.received = len(pcm)
                 t.live = False
                 if isinstance(meta.get('wall'), (int, float)):
                     t.wall = float(meta['wall'])  # keep the original creation time for ordered restore
@@ -2291,12 +2299,12 @@ class Engine:
         return t
 
     def recover(self, take_id, client_id, pcm):
-        """Queue a take uploaded whole. One that is already queued, decoding or done is returned as it is; any other
-        (failed, cancelled, half uploaded) is replaced."""
+        """Queue a take uploaded whole. One that is already queued, decoding or done with at least this much audio is
+        returned as it is; any other (failed, cancelled, cut off) is replaced."""
         with self.recover_lock:
             t = self.get(take_id)
             if t is not None:
-                if t.state in ('queued', 'finalizing', 'done'):
+                if t.state in ('queued', 'finalizing', 'done') and len(pcm) <= t.have():
                     return t
                 t.cancel()
                 self.forget(take_id)
