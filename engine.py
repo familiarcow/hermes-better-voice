@@ -2288,7 +2288,7 @@ class Engine:
             try:
                 if now - wav.stat().st_mtime > SPOOL_TTL_S:
                     wav.unlink()
-                    continue
+                    continue  # its .json goes below
                 tid = wav.stem
                 meta = {}
                 mp = d / f'{tid}.json'
@@ -2306,6 +2306,12 @@ class Engine:
                 self.takes[tid] = t
                 self.turbo.put(t)
             except Exception:
+                continue
+        for mp in d.glob('*.json'):
+            try:
+                if not mp.with_suffix('.wav').exists():
+                    mp.unlink()
+            except OSError:
                 continue
 
     # ---- takes ----

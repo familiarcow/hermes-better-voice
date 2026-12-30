@@ -380,6 +380,26 @@ def file_timeout():
 
 section(file_timeout)
 
+# ---- spool cleanup ----
+def spool_cleanup():
+    d = e.spool_dir()
+    for tid in list(e.takes):
+        e.forget(tid)
+    for tid in ('old', 'fresh'):
+        (d / f'{tid}.wav').write_bytes(wav(S1))
+        (d / f'{tid}.json').write_text(json.dumps({'client_id': 'gw'}))
+    (d / 'orphan.json').write_text('{}')
+    os.utime(d / 'old.wav', (1, 1))
+    e._reload_spool()
+    left = sorted(x.name for x in d.iterdir())
+    check('expired audio, its details and orphan details are gone; a fresh take stays', left == ['fresh.json', 'fresh.wav'], left)
+    j = settled('fresh')
+    check('the fresh take is transcribed for its client', j['state'] == 'done' and e.get('fresh').client_id == 'gw', j)
+    check('a reloaded take knows its length', e.get('fresh').have() == len(S1), e.get('fresh').have())
+
+
+section(spool_cleanup)
+
 # ---- end ----
 e.shutdown()
 print('ALL PASS' if ok else 'SOME FAILED')
