@@ -2233,11 +2233,22 @@ export default {
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
           video: false
         })
-        let ac
+        // the plugin was unloaded while the mic opened (getUserMedia can't be cancelled), or no context: release it
+        const drop = err => {
+          stream.getTracks().forEach(t => t.stop())
+          ac?.close().catch(() => {})
+          throw err
+        }
+        let ac = null
+        if (disposed) drop(new Error('disposed'))
         try {
-          ac = new AudioContext({ sampleRate: 16000 })
-        } catch {
-          ac = new AudioContext()
+          try {
+            ac = new AudioContext({ sampleRate: 16000 })
+          } catch {
+            ac = new AudioContext()
+          }
+        } catch (err) {
+          drop(err)
         }
         if (ac.state === 'suspended') await ac.resume().catch(() => {})
         const src = ac.createMediaStreamSource(stream)
@@ -2247,9 +2258,11 @@ export default {
         try {
           m.proc = await createMicNode(ac, f32 => onAudio(m, f32))
         } catch (err) {
-          stream.getTracks().forEach(t => t.stop())
-          ac.close().catch(() => {})
-          throw err
+          drop(err)
+        }
+        if (disposed) {
+          m.proc.stop()
+          drop(new Error('disposed'))
         }
         const mute = ac.createGain()
         mute.gain.value = 0
@@ -2258,6 +2271,8 @@ export default {
         m.proc.node.connect(mute)
         mute.connect(ac.destination)
         mic = m
+        // it opened after everyone who wanted it left: it must still close
+        if (!hold && !starting && !S.recording && !hf.on) scheduleWarmClose(ARM_WARM_MS)
         stream.getAudioTracks().forEach(t => {
           t.onended = () => {
             if (mic === m) {
@@ -2279,7 +2294,9 @@ export default {
       clearTimeout(warmTimer)
       if (hf.on) return // an open hands-free mic stays open
       warmTimer = setTimeout(() => {
-        if (!S.recording && !hf.on && !hold) closeMic()
+        if (S.recording || hf.on) return // stopping schedules the close again
+        if (hold || starting || (micOpening && !mic)) return scheduleWarmClose(ms) // in use or still opening: look again
+        closeMic()
       }, ms)
     }
 
@@ -2460,7 +2477,7 @@ export default {
         m = await ensureMic()
       } catch {
         starting = null
-        toast('Microphone unavailable for dictation', 'warning')
+        if (!disposed) toast('Microphone unavailable for dictation', 'warning')
         return false
       }
       starting = null
@@ -4434,8 +4451,10 @@ export default {
       const { started, tapSpace, kind, code, emptyBox, warmed } = hold
       hold = null
       if (!started && warmed) scheduleWarmClose(ARM_WARM_MS) // a long tap, not a take: the mic armHold warmed must not stay open
-      if (started) stopTake('release')
-      else if (tapSpace) document.execCommand('insertText', false, ' ') // it was a plain space tap: type it over the highlight like normal
+      if (started) {
+        if (warmed && !S.recording && !starting) scheduleWarmClose(ARM_WARM_MS) // the hold never became a take
+        stopTake('release')
+      } else if (tapSpace) document.execCommand('insertText', false, ' ') // it was a plain space tap: type it over the highlight like normal
       else if (kind === 'key' && code === 'Space' && emptyBox && P().handsFree && P().hfDoubleSpace && dbl.tap(Date.now()))
         hfToggle('space') // double-tap Space in an empty composer (Settings → Hands-free, off by default)
     }
