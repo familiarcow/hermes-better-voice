@@ -4645,13 +4645,13 @@ export default {
         return
       }
       if (!nonEmpty) eat(e)
-      const before = el.textContent || ''
+      const spot = nonEmpty ? readSel(target) : null
       armHold({ kind: 'key', code, emptyBox }, target, P().holdDelayMs + (nonEmpty ? 100 : 0), () => {
-        if (nonEmpty) {
-          const now = el.textContent || ''
-          const typedSpace = now.length === before.length + 1 && /[ \u00a0]$/.test(now)
-          if (document.activeElement === el && typedSpace) document.execCommand('delete')
-        }
+        // this press typed one space at the caret: take it back out, wherever in the text it was
+        const now = spot && document.activeElement === el ? readSel(target) : null
+        const norm = s => s.replace(/\u00a0/g, ' ')
+        if (now && now.start === now.end && now.start === spot.start + 1 && norm(now.full) === norm(`${spot.full.slice(0, spot.start)} ${spot.full.slice(spot.start)}`))
+          document.execCommand('delete')
       })
     }
 

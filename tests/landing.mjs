@@ -91,4 +91,23 @@ await run('two composers', {}, async () => {
   tile.remove()
 })
 
+// ── the space a hold types before it becomes a hold (T12) ──
+for (const [name, before, caret, typed, want] of [
+  ['mid-text', 'start end', 5, 'start  end', 'start alpha beta gamma delta epsilon end'],
+  ['at the end', 'start', 5, 'start ', 'start alpha beta gamma delta epsilon']
+])
+  await run('typed space ' + name, {}, async () => {
+    env.texts = ['alpha beta gamma delta epsilon']
+    setText(before, caret)
+    key('keydown', 'Space')
+    document.execCommand('insertText', false, ' ') // the browser types it
+    eq(`(${name}: the space was typed)`, text(), typed)
+    await sleep(400)
+    eq(`${name}: the space goes when the hold starts`, text(), before)
+    await speak(700)
+    key('keyup', 'Space')
+    await landed(1)
+    eq(`${name}: no extra space after dictating`, text(), want)
+  })
+
 done()

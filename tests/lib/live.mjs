@@ -137,7 +137,7 @@ document.execCommand = (cmd, _, arg) => {
   if (cmd === 'insertText') {
     const t = document.createTextNode(arg)
     r.insertNode(t)
-    r.setStartAfter(t)
+    r.setStart(t, arg.length)
     r.collapse(true)
   }
   input()
