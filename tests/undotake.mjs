@@ -106,6 +106,7 @@ function world({ mode = 'inline', focused = 'rA', draft = '' } = {}) {
   const env = {
     createTakeUndo,
     takeEntry,
+    takeDelta,
     takeUndoPlan,
     undoKeyKind,
     IS_MAC: true,

@@ -3156,7 +3156,7 @@ export default {
         stored,
         owner: t?.owner ?? old?.owner ?? null,
         extra: old?.extra || [], // takes that landed while away: not in the (unmounted) draft, sent with it
-        mustInclude: t?.text ?? old?.mustInclude ?? '',
+        mustInclude: t?.landed || (t?.text ?? old?.mustInclude ?? ''), // as it went in (spacing, a dropped full stop)
         left: delay,
         total: delay,
         hf: !!opt?.hf,
@@ -3310,7 +3310,7 @@ export default {
     const parkAway = t => {
       t.state = 'inserted'
       t.outcome = 'away' // not 'inserted': a queued Enter-send must not fire on it
-      startCountdown(t.target, t.addr, t.stored, t, t.hf ? { delay: hfDelay(t) || 1, hf: true } : undefined) // >= 1 s: t joins cd.extra below before it fires
+      startCountdown(t.target, t.addr, t.stored, t, t.hf || t.hfCarry ? { delay: hfDelay(t) || 1, hf: true, why: hfWhy(t) } : undefined) // >= 1 s: t joins cd.extra below before it fires
       countdowns.get(sendKey(t.target, t.addr))?.extra.push(t)
     }
     // ONE inline row (latest wins) when a send away could not happen; cleared on return to that chat
@@ -3505,6 +3505,8 @@ export default {
       if (!(el instanceof HTMLElement) || !el.closest(COMPOSER)) return
       const cd = countdowns.get(sendKey(targetOf(el), focusedSid()))
       if (cd) {
+        const box = composerBox(cd.target)
+        if (box) cd.mustInclude = editorText(box).trim() // you edited it: this is the message now, wherever it is sent from
         // a send with no pause of its own (stopping hands-free, waiting for a reply to finish) still waits for you to
         // stop typing
         cd.left = cd.total = Math.max(cd.total ?? P().autoSendDelaySec, 2)
@@ -3681,6 +3683,7 @@ export default {
     const rememberTake = async (t, sid, draft0) => {
       const key = sendKey(t.target, t.addr)
       const draft1 = await readDraft(sid)
+      if (draft1 !== null) t.landed = takeDelta(draft0, draft1)?.added.trim() || t.landed
       const e = draft1 === null ? null : takeEntry(draft0, draft1, t.text, t.landAt ? t.landAt.text : null)
       if (!e) return takeUndo.drop(key) // the draft also changed some other way: older entries no longer line up
       Object.assign(e, { target: t.target, addr: t.addr ?? null, sid, text: t.text, hf: !!t.hf, shown: boxText(t.target), shownBefore: null })
@@ -3835,13 +3838,14 @@ export default {
         ok = false
       }
       if (ok && before !== null) land(t.target, before, t.landAt)
+      if (ok && t.landAt) t.landed = t.landAt.text.trim()
       if (ok && typeof draft0 === 'string') await rememberTake(t, undoSid, draft0)
       if (ok) {
         t.state = 'inserted'
         t.outcome = 'inserted'
         justInserted.push(t)
         if (t.hf) {
-          hf.lastTake = { text: t.text, addr: t.addr, stored: t.stored, target: t.target }
+          hf.lastTake = { text: t.text, landed: t.landed || t.text, addr: t.addr, stored: t.stored, target: t.target }
           hfUnsent.add(sendKey(t.target, t.addr))
         }
         forScope(t, () => api(`/takes/${t.id}/ack`, { method: 'POST' }).catch(() => {}))
@@ -4275,10 +4279,10 @@ export default {
       const last = pendingFor(t.target, t.addr).reduce((a, b) => (b.seq > a.seq ? b : a))
       last.hfHadCd = true
       last.hfCarry = last.hfCarry || why
-      last.hfPrevCd = last.hfPrevCd || t.hfPrevCd || { owner: t.owner ?? null, text: t.text }
+      last.hfPrevCd = last.hfPrevCd || t.hfPrevCd || { owner: t.owner ?? null, text: t.landed || t.text }
     }
     // what a resumed / "send it"-only countdown carries: the interrupted send's owner and draft guard
-    const hfCdCarrier = t => ({ owner: t.hfPrevCd?.owner ?? t.owner ?? null, text: t.text || t.hfPrevCd?.text || t.hfStopText || '' })
+    const hfCdCarrier = t => ({ owner: t.hfPrevCd?.owner ?? t.owner ?? null, text: t.landed || t.text || t.hfPrevCd?.text || t.hfStopText || '' })
     // a hands-free message just went out
     const hfSent = cd => {
       hf.sentAt = Date.now()
@@ -4362,7 +4366,7 @@ export default {
         // "Send after a pause" off: stopping sends the message. Takes still transcribing land first, in order, and
         // the last one starts the send (afterInserts); a send waits while Hermes replies and follows the chat-switch
         // rules like any scheduled send. Only a draft hands-free put text in is sent. "send it" countdowns keep going.
-        const stopText = hf.lastTake?.text || ''
+        const stopText = hf.lastTake?.landed || ''
         for (const x of S.takes) {
           if (!x.hf || x.hfSession !== ended || x.hfNoSend) continue
           x.hfStopSend = true

@@ -97,4 +97,27 @@ await run('typing while waiting', HF, async () => {
   eq('...it goes once you stop typing', env.sent, [['rA', 'Fix the login bug on Safari']])
 })
 
+// ── a scheduled send after a chat switch (T8) ──
+const PTT = { autoSend: true, autoSendDelaySec: 3 }
+await run('mid-text take, then another chat', PTT, async () => {
+  env.texts = ['Yes.']
+  setText('start end', 6)
+  await dictate()
+  await until(() => acks())
+  await goChat('rB', 'sB')
+  await until(() => env.sent.length, 5000)
+  eq('a take fitted into a sentence is still sent to its chat after a switch', env.sent, [['rA', 'start Yes end']])
+})
+await run('edited, then another chat', PTT, async () => {
+  env.texts = ['Fix the login bug today']
+  setText('', 0)
+  await dictate()
+  await until(() => acks())
+  setText('Fix the logout bug today', 24)
+  input()
+  await goChat('rB', 'sB')
+  await until(() => env.sent.length, 5000)
+  eq('...so is one you corrected by hand', env.sent, [['rA', 'Fix the logout bug today']])
+})
+
 done()
