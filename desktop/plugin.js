@@ -724,6 +724,7 @@ export const createMicNode = async (ac, onBlock) => {
   }
 }
 const SEND_EVERY_MS = 250
+const MAX_POST = 1024 * 1024 // bytes of audio per request (the gateway refuses more than 2 MiB)
 const GIVE_UP_MS = 10 * 60_000
 const COMPOSER = '[data-composer-target]' // chat surface (app/chat/index.tsx:759)
 // The chat's input form is found through OUR OWN bar: the composer.top slot renders inside the composer's form
@@ -2705,7 +2706,7 @@ export default {
             t.created = true
             if (t.aborted) return dropRemote(t) // the create may have landed after abort's DELETE
           }
-          const end = t.n * 2
+          const end = Math.min(t.n * 2, t.sent + MAX_POST) // a restarted gateway gets the whole take again: in slices
           if (t.sent < end) {
             const bytes = copyBytes(t, t.sent, end)
             const r = await api(`/takes/${t.id}/audio?offset=${t.sent}`, {

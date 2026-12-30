@@ -51,4 +51,28 @@ await run('two takes, two spots', {}, async () => {
   eq('a later spot moves with the text put in before it', text(), 'aa one one one one one bb two two two two two cc')
 })
 
+// ── a gateway restart mid-dictation (GW1): the whole take is sent again, in pieces the gateway accepts ──
+await run('gateway restart', {}, async () => {
+  env.texts = ['A very long dictation']
+  let restarted = false
+  env.rest = (path, opts) => {
+    if (/\/end$/.test(path) && !restarted) {
+      restarted = true
+      throw new Error('404 unknown_take')
+    }
+    if (/\/audio\?/.test(path) && opts.upload.bytes.byteLength > 2 * 1024 * 1024) throw new Error('400 chunk_too_large')
+  }
+  key('keydown', 'Space')
+  await sleep(400)
+  const f = new Float32Array(1024).fill(0.1)
+  for (let i = 0; i < 1250; i++) {
+    env.proc.onaudioprocess({ inputBuffer: { getChannelData: () => f } }) // 80 s = 2.5 MB
+    if (i % 100 === 0) await sleep(60)
+  }
+  key('keyup', 'Space')
+  await landed(1)
+  eq('a take longer than one request survives a gateway restart', [restarted, text()], [true, 'A very long dictation'])
+  eq('no request over 1 MiB', Math.max(...env.posts) <= 1024 * 1024, true)
+})
+
 done()
