@@ -1116,16 +1116,22 @@ class Take:
             self.e.pool.drop(w)
 
     # ---- ending ----
-    def end(self):
+    def end(self, auto=False):
+        """auto: the sweeper ends it because uploads stopped, not the client."""
         with self.lock:
             if self.state != 'recording':
                 return
+            if auto and time.monotonic() - self.last_io <= AUTO_END_S:
+                return  # audio arrived since the sweeper looked
             self.state = 'queued'
             w, self.worker = self.worker, None
         if w is not None:
             threading.Thread(target=self._flush, args=(w,), daemon=True).start()
         if not self.pcm and not self.ext_path:
-            self.text, self.source, self.state = '', 'turbo', 'done'
+            if auto:  # nothing ever arrived: a failed upload, not a silent take
+                self.error, self.state = 'no_audio', 'error'
+            else:
+                self.text, self.source, self.state = '', 'turbo', 'done'
             self.done.set()
             return
         if not self.ext_path:
@@ -2363,7 +2369,7 @@ class Engine:
                 if t.state == 'recording':
                     idle = now - t.last_io
                     if idle > AUTO_END_S:
-                        t.end()
+                        t.end(auto=True)
                     elif idle > LIVE_IDLE_S and t.worker is not None:
                         t.detach()
                 elif t.state in ('done', 'error', 'cancelled') and now - t.created > RESULT_TTL_S:

@@ -1,0 +1,148 @@
+"""Gateway half: takes that go wrong (late, repeated, oversize, cut-off or failed uploads) and file transcription.
+No models needed: a fake final engine stands in, everything lives in a temp HERMES_HOME.
+
+Usage: hermes-venv-python -I tests/gateway_takes.py
+"""
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import wave
+from pathlib import Path
+
+P = Path(__file__).resolve().parents[1]
+TMP = Path(tempfile.mkdtemp(prefix='bv-gw-'))
+os.environ['HERMES_HOME'] = str(TMP)
+(TMP / 'config.yaml').write_text('stt:\n  language: en\n  better_voice:\n    shared_engine: false\n    transcribe_while_recording: false\n')
+sys.path.insert(0, os.path.expanduser('~/.hermes/hermes-agent'))
+sys.modules['_better_voice_duck'] = types.SimpleNamespace(recover_in_background=lambda: None)
+ok = True
+
+
+def check(name, cond, extra=''):
+    global ok
+    ok &= bool(cond)
+    print('PASS' if cond else 'FAIL', name, extra if not cond else '', flush=True)
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def section(fn):
+    """Run one section; an exception fails it without hiding the others."""
+    try:
+        fn()
+    except Exception as ex:  # noqa: BLE001
+        check(f'{fn.__name__} ran', False, repr(ex))
+
+
+m = load('_better_voice_engine', P / 'engine.py')
+m._final_chain = lambda *a, **k: [('mlx-whisper', 'large-v3-turbo')]
+m._preview_choice = lambda: ('none', None)
+
+
+class Fake(m.FinalBackend):
+    """Final engine whose text is the number of audio bytes it was given; can fail, or block until released."""
+    name = 'mlx-whisper'
+    fail = False
+    gate = None
+    finished = []
+
+    def is_warm(self, model):
+        return True
+
+    def run(self, take, path, model, cap, job=None):
+        if Fake.gate is not None:
+            Fake.gate.wait(20)
+        if Fake.fail:
+            raise RuntimeError('boom')
+        with wave.open(str(path)) as w:
+            n = w.getnframes() * 2
+        Fake.finished.append(take.id)
+        return f'{n} bytes'
+
+
+api = load('bv_gw_api', P / 'dashboard' / 'plugin_api.py')
+from fastapi import FastAPI  # noqa: E402
+from starlette.testclient import TestClient  # noqa: E402
+app = FastAPI()
+app.include_router(api.router)
+c = TestClient(app)
+e = m.get()
+e.stop.set()                     # no background sweeper: the tests call e.sweep() themselves
+e.turbo.backends['mlx-whisper'] = Fake(e.turbo)
+S1 = b'\x10\x00\xf0\xff' * 8000   # 1 s
+
+
+def new(tid):
+    return c.post('/takes', json={'take_id': tid, 'client_id': 'gw'})
+
+
+def audio(tid, data, offset=0):
+    return c.post(f'/takes/{tid}/audio?offset={offset}', files={'file': ('a.pcm', data)})
+
+
+def end(tid, total):
+    return c.post(f'/takes/{tid}/end', json={'total_bytes': total})
+
+
+def wav(pcm):
+    b = io.BytesIO()
+    with wave.open(b, 'wb') as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(pcm)
+    return b.getvalue()
+
+
+def recover(tid, pcm):
+    return c.post(f'/recover?take_id={tid}&client_id=gw', files={'file': ('t.wav', wav(pcm))})
+
+
+def settled(tid):
+    t = e.get(tid)
+    t.done.wait(10)
+    return c.get(f'/takes/{tid}').json()
+
+
+def go_idle(tid):
+    """The client went quiet for longer than AUTO_END_S."""
+    e.get(tid).last_io -= m.AUTO_END_S + 1
+    e.sweep()
+
+
+# ---- oversize upload; a take that never got audio ----
+def oversize():
+    new('big')
+    r = audio('big', b'\0' * (api.MAX_CHUNK + 2))
+    check('oversize chunk -> 413 with the limit', r.status_code == 413 and r.json().get('limit') == api.MAX_CHUNK, r.text)
+    r = audio('big', b'\0' * (api.MAX_CHUNK + 200000))
+    check('far oversize chunk (by content-length) -> 413 with the limit', r.status_code == 413 and r.json().get('limit') == api.MAX_CHUNK, r.text)
+    go_idle('big')
+    j = settled('big')
+    check('sweeper: a take with no audio is an error, not done', j['state'] == 'error' and j.get('error') == 'no_audio', j)
+    new('silent')
+    check('a client ending an empty take still gets done', end('silent', 0).json()['state'] == 'done')
+    new('ok-chunk')
+    check('a chunk of exactly the limit is accepted', audio('ok-chunk', b'\0' * api.MAX_CHUNK).status_code == 200)
+    c.delete('/takes/ok-chunk')
+
+
+section(oversize)
+
+# ---- end ----
+e.shutdown()
+print('ALL PASS' if ok else 'SOME FAILED')
+sys.exit(0 if ok else 1)

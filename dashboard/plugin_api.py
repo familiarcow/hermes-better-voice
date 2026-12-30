@@ -53,16 +53,23 @@ async def _json(request):
         return {}
 
 
+class _TooLarge(Exception):
+    pass
+
+
 async def _file_bytes(request, limit):
+    """The uploaded file's bytes, None if there is no file, or _TooLarge above limit."""
     n = request.headers.get('content-length')
     if n and n.isdigit() and int(n) > limit + 65536:
-        return None
+        raise _TooLarge
     form = await request.form()
     f = form.get('file')
     if f is None or not hasattr(f, 'read'):
         return None
     data = await f.read(limit + 1)
-    return data if len(data) <= limit else None
+    if len(data) > limit:
+        raise _TooLarge
+    return data
 
 
 def _safe_id(v):
@@ -103,7 +110,10 @@ async def audio(take_id: str, request: Request, offset: int = 0):
         return _bad('unknown_take', 404)
     if t.state != 'recording':
         return _bad('not_recording', 409, state=t.state, have=t.have())
-    data = await _file_bytes(request, MAX_CHUNK)
+    try:
+        data = await _file_bytes(request, MAX_CHUNK)
+    except _TooLarge:
+        return _bad('chunk_too_large', 413, limit=MAX_CHUNK, have=t.have())  # send it in slices of at most `limit`
     if data is None:
         return _bad('bad_audio')
     have = t.have()
@@ -172,7 +182,10 @@ async def recover(request: Request, take_id: str = '', client_id: str = ''):
     import wave
     if not _safe_id(take_id) or take_id.startswith(('stock-', 'file-')):
         return _bad('bad_take_id')
-    data = await _file_bytes(request, MAX_WAV)
+    try:
+        data = await _file_bytes(request, MAX_WAV)
+    except _TooLarge:
+        return _bad('take_too_long', 413, limit=MAX_WAV)
     if data is None:
         return _bad('bad_audio')
     try:
