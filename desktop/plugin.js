@@ -4267,10 +4267,19 @@ export default {
         .then(() => host.composer.getDraft(sid))
         .then(d => {
           if (typeof d !== 'string') return
+          // still exactly as that take left it (⌘Z's record): put back what was there, wherever in the text it went
+          const key = sendKey(last.target, last.addr)
+          const e = takeUndo.top(key)
+          const plan = e && e.text === last.text ? takeUndoPlan(e, d, 'undo') : null
+          if (plan) {
+            takeUndo.undone(key, e)
+            if (!plan.text.trim()) hfUnsent.delete(key)
+            return host.composer.setDraft(sid, plan.text)
+          }
           const body = d.replace(/\s+$/, '')
           if (!body.endsWith(last.text)) return // edited since: leave it
           const rest = body.slice(0, body.length - last.text.length).replace(/\s+$/, '')
-          if (!rest) hfUnsent.delete(sendKey(last.target, last.addr))
+          if (!rest) hfUnsent.delete(key)
           return host.composer.setDraft(sid, rest)
         })
         .catch(() => {})

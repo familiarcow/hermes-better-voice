@@ -110,4 +110,23 @@ for (const [name, before, caret, typed, want] of [
     eq(`${name}: no extra space after dictating`, text(), want)
   })
 
+// ── "scratch that" (T10) ──
+const heard = async s => {
+  const n = env.calls.filter(c => /\/ack$/.test(c)).length
+  env.texts.push(s)
+  await speak(900)
+  await quiet(1500)
+  await landed(n + 1)
+}
+await run('scratch that', { handsFree: true, hfTrigger: { kind: 'key', code: 'F13' } }, async () => {
+  setText('start end', 6)
+  key('keydown', 'F13')
+  key('keyup', 'F13')
+  await quiet(700)
+  await heard('alpha beta gamma delta epsilon')
+  eq('(it landed mid-text)', text(), 'start alpha beta gamma delta epsilon end')
+  await heard('scratch that')
+  eq('"scratch that" takes a sentence back out of the middle of the text', text(), 'start end')
+})
+
 done()
