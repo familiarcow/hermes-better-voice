@@ -288,6 +288,48 @@ def late_preview():
 
 section(late_preview)
 
+# ---- voice messages without av ----
+def voice_message():
+    def no_av(path, max_seconds):
+        raise ImportError("No module named 'av'")
+    real_local, real_ff = m._local, getattr(m, '_ffmpeg', lambda: None)
+    m._local = lambda: types.SimpleNamespace(pcm=no_av, MAX_BYTES=20 * 1024 * 1024)
+    b = m.SubprocessFinal(e.turbo, 'mlx-whisper')
+    t = m.Take(e, 'file-x', ext_path='x')
+    src = TMP / 'src.wav'
+    src.write_bytes(wav(S1 * 2))
+    try:
+        exe = real_ff()
+        if exe is None:
+            print('SKIP ffmpeg conversion: no ffmpeg on this machine')
+        else:
+            for ext, codec in (('m4a', 'aac'), ('ogg', 'flac')):   # flac-in-ogg: every ffmpeg build has it
+                f = TMP / f'-voice note.{ext}'
+                subprocess.run([exe, '-nostdin', '-loglevel', 'error', '-y', '-i', str(src), '-c:a', codec, f'file:{f}'], check=True)
+                out, tmp = b._wav_for(t, str(f))
+                with wave.open(out) as w:
+                    secs = w.getnframes() / w.getframerate()
+                check(f'.{ext} is converted without av', m._wav_ok(out) and tmp == out and abs(secs - 2) < 0.2, f'{secs}')
+                os.unlink(tmp)
+            (TMP / 'junk.ogg').write_bytes(b'OggS' + b'\0' * 200)
+            try:
+                b._wav_for(t, str(TMP / 'junk.ogg'))
+                check('a broken file is an error', False)
+            except RuntimeError as ex:
+                check('a broken file is an error', 'ffmpeg could not read' in str(ex), repr(ex))
+        m._ffmpeg = lambda: None
+        try:
+            b._wav_for(t, str(TMP / 'x.ogg'))
+            check('neither av nor ffmpeg: the error says what to install', False)
+        except Exception as ex:  # noqa: BLE001
+            check('neither av nor ffmpeg: the error says what to install', 'install ffmpeg' in str(ex), repr(ex))
+        check('a 16 kHz mono WAV needs neither', b._wav_for(t, str(src)) == (str(src), None))
+    finally:
+        m._local, m._ffmpeg = real_local, real_ff
+
+
+section(voice_message)
+
 # ---- end ----
 e.shutdown()
 print('ALL PASS' if ok else 'SOME FAILED')

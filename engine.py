@@ -1369,6 +1369,35 @@ def _clean_env():
     return env
 
 
+def _ffmpeg():
+    """The ffmpeg command, or None. A gateway started by launchd/systemd may not have Homebrew's bin on its PATH."""
+    import shutil
+    return shutil.which('ffmpeg') or next(
+        (p for p in ('/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/usr/bin/ffmpeg') if os.access(p, os.X_OK)), None)
+
+
+def _ffmpeg_pcm(path, max_seconds):
+    """Any audio file -> 16 kHz mono s16le bytes through the ffmpeg command: vendor/local_stt.pcm() without av, same limits."""
+    exe = _ffmpeg()
+    if exe is None:
+        raise RuntimeError('cannot read this audio format: install ffmpeg (or av and numpy in the Hermes environment)')
+    p = Path(path).resolve()
+    if not p.is_file() or not 0 < p.stat().st_size <= _local().MAX_BYTES:
+        raise ValueError('invalid audio')
+    try:
+        r = subprocess.run([exe, '-nostdin', '-hide_banner', '-loglevel', 'error', '-protocol_whitelist', 'file,pipe', '-i', f'file:{p}',
+                            '-map', '0:a:0', '-t', str(max_seconds + 1), '-ar', '16000', '-ac', '1', '-f', 's16le', 'pipe:1'],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=120, env=_clean_env())
+    except subprocess.TimeoutExpired:
+        raise RuntimeError('ffmpeg took too long to read this audio') from None
+    if r.returncode != 0:
+        _log.warning('ffmpeg could not read an audio file: %s', r.stderr.decode('utf-8', 'replace').strip()[-300:])
+        raise RuntimeError('ffmpeg could not read this audio')
+    if len(r.stdout) > max_seconds * 32000:
+        raise ValueError('audio too long')
+    return r.stdout
+
+
 class _EngineGone(RuntimeError):
     """The shared engine's connection ended mid-take (daemon or worker died)."""
 
@@ -1522,15 +1551,20 @@ class SubprocessFinal(FinalBackend):
 
     def _wav_for(self, take, path):
         """The worker reads 16 kHz mono s16 WAV only (no ffmpeg in its venv). Anything else is converted here with the
-        vendored av-based reader. Returns (path, tmp_to_delete_or_None)."""
+        vendored av-based reader, or the ffmpeg command where av is not installed (mlx-only installs).
+        Returns (path, tmp_to_delete_or_None)."""
         if _wav_ok(path):
             return path, None
         import tempfile
-        audio = _local().pcm(path, 600)  # float32 mono 16 kHz; needs av (Hermes env)
-        import numpy as np
+        try:
+            audio = _local().pcm(path, 600)  # float32 mono 16 kHz; needs av and numpy (Hermes env)
+            import numpy as np
+            pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype('<i2').tobytes()
+        except ImportError:
+            pcm = _ffmpeg_pcm(path, 600)
         fd, tmp = tempfile.mkstemp(suffix='.wav')
         os.close(fd)
-        _write_wav(tmp, (np.clip(audio, -1.0, 1.0) * 32767).astype('<i2').tobytes())
+        _write_wav(tmp, pcm)
         return tmp, tmp
 
     def idle_unload(self, idle_s):
