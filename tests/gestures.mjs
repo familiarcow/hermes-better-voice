@@ -16,9 +16,25 @@ await run('warm timer during a hold', {}, async () => {
   await sleep(2 * WARM + 300)
   eq('a space typed as the warm mic is due to close does not keep it open', env.mics.size, 0)
 })
-await run('slow mic', {}, async () => {
+await run('typing', {}, async () => {
+  let opened = 0
+  for (const ms of [60, 130, 180, 230]) {
+    setText('some words', 10)
+    key('keydown', 'Space')
+    await sleep(ms)
+    opened = Math.max(opened, env.mics.size)
+    key('keyup', 'Space')
+    await sleep(120)
+    opened = Math.max(opened, env.mics.size)
+  }
+  eq('a space typed at any speed under the hold delay never opens the mic', opened, 0)
+})
+const F13 = { trigger: { kind: 'key', code: 'F13' } }
+await run('slow mic', F13, async () => {
   env.gumDelay = 2600
-  await tapSpace(200)
+  key('keydown', 'F13')
+  await sleep(200)
+  key('keyup', 'F13')
   await sleep(2800)
   eq('(the slow mic did open)', env.mics.size, 1)
   await sleep(2300)
@@ -27,7 +43,7 @@ await run('slow mic', {}, async () => {
 await run('unload while opening', {}, async p => {
   env.gumDelay = 300
   key('keydown', 'Space')
-  await sleep(200)
+  await sleep(400)
   p.dispose()
   await sleep(500)
   eq('a mic that opens after the plugin was unloaded is released, no toast', [env.mics.size, env.toasts], [0, []])
@@ -64,12 +80,12 @@ for (const k of ['Enter', 'Escape'])
     await sleep(WARM + 300) // the mic closed; the take is still transcribing
     setText('x', 1)
     key('keydown', 'Space')
-    await sleep(200) // armed and warmed, not started
+    await sleep(200) // armed, not started
     const open = env.mics.size
     key('keydown', k, { key: k })
     key('keyup', 'Space')
     await sleep(2300)
-    eq(`${k} while a hold is only armed closes the mic it warmed`, [open, env.mics.size], [1, 0])
+    eq(`${k} while a hold is only armed leaves the mic closed`, [open, env.mics.size], [0, 0])
   })
 
 // ── pressing again while the mic opens (G4) ──

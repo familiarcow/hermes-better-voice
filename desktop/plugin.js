@@ -613,7 +613,7 @@ const PENDING = new Set(['recording', 'processing', 'ready', 'inserting'])
 const MIN_TAKE_S = 0.35
 const WARM_MS = 30_000
 const ARM_WARM_MS = 2_000 // after an arm that never became a take (a typed space): close the warmed mic soon
-const ARM_WARM_AFTER_MS = 120 // a key/button must stay down this long before the mic warms: typing taps (~50-110 ms) never open it
+const ARM_WARM_AFTER_MS = 120 // a mouse button or non-typing key held this long warms the mic early; Space never does (see armHold)
 const PREROLL_SAMPLES = 8000 // 500 ms @ 16 kHz
 
 // ── mic capture: AudioWorklet (ScriptProcessorNode is deprecated) ──
@@ -4625,9 +4625,9 @@ export default {
     const armHold = (spec, target, delay, onStart) => {
       hold = { ...spec, target, started: false, timer: 0, warm: 0, warmed: false }
       const mine = hold
-      // warm the mic part-way through arming so the first word is not clipped, but only once the press outlasts a
-      // typing tap: warming on every keydown lit the macOS mic indicator for each space typed
-      mine.warm = setTimeout(() => {
+      // Warm the mic part-way through arming so the first word is not clipped. Never for Space: people type it, a slow
+      // tap outlasts any cutoff short of the hold delay, and each one lit the macOS mic indicator.
+      if (spec.code !== 'Space') mine.warm = setTimeout(() => {
         if (hold !== mine || disposed) return
         mine.warmed = true
         ensureMic().catch(() => {})
