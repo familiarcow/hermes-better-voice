@@ -4499,12 +4499,22 @@ export default {
     }
 
     let hfKey = null // the hands-free start/stop key while it is down (its keyup is eaten too)
+    // A modifier as the start/stop key (Right ⌘): it is also half of every shortcut, so it only counts when pressed
+    // and released alone. Registered first: ⌘Z and Enter handlers stop the event before onKeyDown would see it.
+    let hfMod = null
+    const onModUsed = e => {
+      if (hfMod && e.code !== hfMod) hfMod = null
+    }
     const onKeyDown = e => {
       if (capturing) return
       if (hf.speech) stopSpeaking() // any key stops a reply being read out
       const ht = P().handsFree ? P().hfTrigger : null
       if (ht && ht.kind === 'key' && e.code === ht.code && !otherMods(e, ht.code) && !e.isComposing) {
         // the start/stop key works anywhere in the window, not only in a composer
+        if (MOD_CODES.includes(e.code)) {
+          if (!e.repeat) hfMod = e.code
+          return
+        }
         eat(e)
         hfKey = e.code
         if (!e.repeat) hfToggle('key')
@@ -4581,6 +4591,11 @@ export default {
     }
 
     const onKeyUp = e => {
+      if (hfMod && e.code === hfMod) {
+        hfMod = null
+        hfToggle('key')
+        return eat(e)
+      }
       if (hfKey && e.code === hfKey) {
         hfKey = null
         return eat(e)
@@ -4732,11 +4747,13 @@ export default {
     }
 
     const onBlur = () => {
+      hfMod = null
       releaseHold()
       if (micG) onPointerUp()
     }
 
     const opts = { capture: true }
+    for (const type of ['keydown', 'pointerdown', 'mousedown', 'wheel']) ctx.addEventListener(window, type, onModUsed, { capture: true, passive: true })
     ctx.addEventListener(window, 'keydown', onUndoKeys, opts) // ⌘Z / Ctrl+Z right after a take: that whole take
     ctx.addEventListener(window, 'beforeinput', onUndoInput, opts)
     ctx.addEventListener(window, 'keydown', onSendKeys, opts) // before onKeyDown; they handle disjoint keys

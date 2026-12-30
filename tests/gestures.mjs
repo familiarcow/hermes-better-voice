@@ -86,4 +86,28 @@ await run('second hold while the mic opens', {}, async () => {
   eq('...and lands', [await until(() => text()), text()], [true, 'hello there my friend again'])
 })
 
+// ── a modifier as the hands-free key (G5) ──
+await run('Right ⌘', { handsFree: true, hfTrigger: { kind: 'key', code: 'MetaRight' } }, async () => {
+  const down = () => key('keydown', 'MetaRight', { key: 'Meta', metaKey: true }, page)
+  const up = () => (key('keyup', 'MetaRight', { key: 'Meta' }, page), sleep(30))
+  down()
+  key('keydown', 'KeyC', { key: 'c', metaKey: true }, page)
+  await up()
+  eq('⌘C does not start hands-free', state(), null)
+  down()
+  fire(page, 'pointerdown', { metaKey: true })
+  await up()
+  eq('⌘-click does not start hands-free', state(), null)
+  down()
+  window.dispatchEvent(new window.Event('blur')) // ⌘Tab
+  await up()
+  eq('⌘Tab does not start hands-free', state(), null)
+  down()
+  await up()
+  eq('the key on its own starts hands-free', state(), 'hf')
+  down()
+  await up()
+  eq('...and stops it', state(), null)
+})
+
 done()
