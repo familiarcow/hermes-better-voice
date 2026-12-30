@@ -3460,6 +3460,18 @@ export default {
       }
       return true
     }
+    // the user sends this composer's message by hand (Enter, the Send button)
+    const userSent = target => {
+      const key = sendKey(target, focusedSid())
+      cancelCountdown(key) // the auto-send countdown is moot
+      takeUndo.drop(key) // and what it sends is no longer a take ⌘Z can take back
+      hfUnsent.delete(key)
+    }
+    const onSendClick = e => {
+      const b = e.target instanceof Element ? e.target.closest('button[type="submit"]') : null
+      if (!b || !b.closest(COMPOSER) || b.disabled || !SEND_LABELS.has((b.getAttribute('aria-label') || '').trim())) return
+      userSent(targetOf(b))
+    }
     const onSendKeys = e => {
       if (e.key !== 'Enter' && e.key !== 'Escape') return
       if (e.isComposing || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return
@@ -3486,12 +3498,7 @@ export default {
       }
       if (queues.has(key)) return consume(e) // already queued: Enter again does nothing extra
       const pend = pendingFor(target, addr)
-      if (!pend.length) {
-        cancelCountdown(key) // the user is sending by hand: the auto-send countdown is moot
-        takeUndo.drop(key) // and what it sends is no longer a take ⌘Z can take back
-        hfUnsent.delete(key)
-        return
-      }
+      if (!pend.length) return userSent(target)
       consume(e)
       const carrier = pend.reduce((a, b) => (b.seq > a.seq ? b : a))
       queues.set(key, { key, target, addr, carrier })
@@ -3500,12 +3507,14 @@ export default {
 
     // typing during an auto-send countdown restarts it (cheap: one map lookup per input event)
     const onComposerInput = e => {
-      if (!countdowns.size) return
+      if (!countdowns.size && !hfUnsent.size) return
       const el = e.target
       if (!(el instanceof HTMLElement) || !el.closest(COMPOSER)) return
-      const cd = countdowns.get(sendKey(targetOf(el), focusedSid()))
+      const key = sendKey(targetOf(el), focusedSid())
+      const box = composerBox(targetOf(el))
+      if (box && !editorText(box).trim()) hfUnsent.delete(key) // emptied: what is typed next is not hands-free's to send
+      const cd = countdowns.get(key)
       if (cd) {
-        const box = composerBox(cd.target)
         if (box) cd.mustInclude = editorText(box).trim() // you edited it: this is the message now, wherever it is sent from
         // a send with no pause of its own (stopping hands-free, waiting for a reply to finish) still waits for you to
         // stop typing
@@ -4260,7 +4269,9 @@ export default {
           if (typeof d !== 'string') return
           const body = d.replace(/\s+$/, '')
           if (!body.endsWith(last.text)) return // edited since: leave it
-          return host.composer.setDraft(sid, body.slice(0, body.length - last.text.length).replace(/\s+$/, ''))
+          const rest = body.slice(0, body.length - last.text.length).replace(/\s+$/, '')
+          if (!rest) hfUnsent.delete(sendKey(last.target, last.addr))
+          return host.composer.setDraft(sid, rest)
         })
         .catch(() => {})
     }
@@ -4869,6 +4880,7 @@ export default {
     ctx.addEventListener(window, 'pointerdown', onPointerDown, opts)
     ctx.addEventListener(window, 'pointerup', onPointerUp, opts)
     ctx.addEventListener(window, 'pointercancel', onPointerCancel, opts)
+    ctx.addEventListener(window, 'click', onSendClick, opts)
     ctx.addEventListener(window, 'click', onClick, opts)
     ctx.addEventListener(window, DICTATION_EVENT, onDictationRequest, opts)
     // a voice menu / the fan may be opening: give Better Voice's rows to it (kickMenus)

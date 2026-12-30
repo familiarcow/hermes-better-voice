@@ -120,4 +120,38 @@ await run('edited, then another chat', PTT, async () => {
   eq('...so is one you corrected by hand', env.sent, [['rA', 'Fix the logout bug today']])
 })
 
+// ── sending by hand, or clearing the message, is the end of it (T5) ──
+const clear = () => {
+  setText('', 0)
+  input()
+}
+await run('Send button during a countdown', PTT, async () => {
+  env.texts = ['Fix the login bug today']
+  setText('', 0)
+  await dictate()
+  await until(() => acks())
+  fire(sendB, 'click')
+  clear() // Hermes sent it and cleared the composer
+  setText('a new half-written', 18)
+  await sleep(4600)
+  eq('clicking Send ends the countdown: what you type next is not sent', env.sent, [])
+})
+for (const [name, act] of [
+  ['clicking Send', () => (fire(sendB, 'click'), setText('', 0))],
+  ['clearing the box', clear],
+  ['"scratch that"', () => say('scratch that')]
+])
+  await run(name, HF, async () => {
+    await begin()
+    await say('Fix the login bug today')
+    await act()
+    await sleep(50)
+    eq(`(${name}: the box is empty)`, text(), '')
+    setText('typed by hand', 13)
+    input()
+    await hfKey() // stop hands-free
+    await sleep(600)
+    eq(`after ${name}, stopping hands-free does not send what you typed`, env.sent, [])
+  })
+
 done()
