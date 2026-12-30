@@ -110,4 +110,41 @@ await run('Right ⌘', { handsFree: true, hfTrigger: { kind: 'key', code: 'MetaR
   eq('...and stops it', state(), null)
 })
 
+// ── push-to-talk inside hands-free (G8, G9) ──
+const HF_KEY = { handsFree: true, hfTrigger: { kind: 'key', code: 'F13' } }
+const hfKey = async () => {
+  key('keydown', 'F13', {}, page)
+  key('keyup', 'F13', {}, page)
+  await sleep(30)
+}
+await run('PTT in hands-free', HF_KEY, async () => {
+  await hfKey()
+  await quiet(700)
+  await dictate(1000)
+  await quiet(1500)
+  await sleep(100)
+  eq('push-to-talk inside hands-free makes one take, not two', takesStarted(), 1)
+  await speak(700)
+  await quiet(1500)
+  await sleep(100)
+  eq('...and hands-free still hears the next sentence', takesStarted(), 2)
+})
+await run('Escape after a new PTT take', HF_KEY, async () => {
+  env.hold = true
+  await hfKey()
+  await quiet(700)
+  await dictate(600)
+  await until(() => env.calls.some(c => /\/end$/.test(c)))
+  key('keydown', 'Escape', { key: 'Escape' })
+  await quiet(1500)
+  await dictate(600)
+  await sleep(50)
+  key('keydown', 'Escape', { key: 'Escape' })
+  await sleep(30)
+  eq('Escape cancels the new push-to-talk take first and keeps listening', state(), 'hf')
+  key('keydown', 'Escape', { key: 'Escape' })
+  await sleep(30)
+  eq('...the one after exits', state(), null)
+})
+
 done()

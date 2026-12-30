@@ -2500,6 +2500,7 @@ export default {
       const t = newTake(target)
       t.hold = hold
       if (opt.hf) hfMark(t)
+      hf.escArmed = false // a new take of any kind: Escape cancels this one first
       t.sel = captureSel(target)
       const key = sendKey(t.target, t.addr)
       const was = countdowns.get(key)
@@ -2559,6 +2560,11 @@ export default {
       } else {
         t.state = 'processing'
         if (t.hf) hf.lastVoice = Date.now()
+      }
+      if (hf.on && !t.hf) {
+        // push-to-talk inside hands-free: the detector heard those words too; it must not start a take from them
+        hf.vad?.reset()
+        if (mic) Object.assign(mic, { ring: [], ringN: 0 })
       }
       if (hf.on) startMeter() // the bars keep following the room between hands-free takes
       notify()
