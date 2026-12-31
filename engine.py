@@ -35,9 +35,9 @@ import uuid
 import wave
 from pathlib import Path
 
-def _read_version():
+def _read_version(root=None):
     try:
-        for line in (Path(__file__).resolve().parent / 'plugin.yaml').read_text().splitlines():
+        for line in ((root or Path(__file__).resolve().parent) / 'plugin.yaml').read_text().splitlines():
             if line.startswith('version:'):
                 return line.split(':', 1)[1].strip().strip('"\'')
     except OSError:
@@ -45,7 +45,28 @@ def _read_version():
     return '0.0.0'
 
 
-VERSION = _read_version()
+
+VERSION = _read_version()             # the code this process is running; the files on disk may be newer (update_info)
+
+
+def update_info(root=None):
+    """{'installed': version on disk, 'available': True | False | None}. No network: Hermes checks installed plugins
+    itself (daily by default) and records the result; this reads that record. None = no result for this install."""
+    root = Path(root) if root else Path(__file__).resolve().parent
+    out = {'installed': _read_version(root), 'available': None}
+    try:
+        rec = json.loads((root.parent / '.install-metadata.json').read_text(encoding='utf-8-sig')).get(root.name)
+        rows = json.loads((root.parent.parent / 'plugin-update-checks' / 'results.json').read_text(encoding='utf-8-sig'))
+        row = next(r for r in rows if r.get('name') == root.name)
+        # a result for a revision or source that is no longer installed says nothing about this one
+        if all(row['checked_install'].get(k) == rec.get(k) for k in ('source', 'revision')) and not rec.get('pinned'):
+            if isinstance(row.get('update_available'), bool):
+                out['available'] = row['update_available']
+    except Exception:
+        pass
+    return out
+
+
 MAX_TAKE_BYTES = 600 * 32000          # 600 s of 16 kHz s16le
 MAX_TAKES = 64                        # cap on concurrent/unacked takes in memory
 LIVE_IDLE_S = 20                      # recording take with no audio this long -> detach worker
@@ -2444,7 +2465,7 @@ class Engine:
             preview = 'unknown'
         return {'ok': True, 'version': VERSION, 'worker': self.pool.status(),
                 'turbo': turbo, 'queue': self.turbo.q.qsize(), 'final': final, 'preview': preview,
-                'shared_engine': _shared_enabled()}
+                'shared_engine': _shared_enabled(), 'update': update_info()}
 
     # ---- housekeeping ----
     def _sweeper(self):

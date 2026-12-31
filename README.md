@@ -405,6 +405,18 @@ The shared engine is only an engine: it holds no profile's data and cannot list 
   - Undo after `✕` restores the dictation but not a queued send.
   - Tested on Apple Silicon Macs only. See [docs/SETUP.md](docs/SETUP.md) for other computers.
 
+## Updates
+
+Hermes checks installed plugins for updates by itself (once a day by default) and installs them unless you turned that
+off with `hermes plugins auto-update off`. Better Voice makes no update check of its own.
+
+**Settings → Better Voice → Version** shows your version. It moves to the top of the page, and the voice menu says
+"Better Voice settings · update", when there is something for you to do:
+- **Update available:** update in Capabilities → Plugins, or run `hermes plugins update better-voice`.
+- **Installed but not running yet:** restart Hermes.
+- **This app is behind Hermes:** press ⌘K → **Reload desktop plugins**. If Hermes runs on another computer, install
+  again on this one: Capabilities → Plugins → **Install from Git** with **Desktop** and **Force reinstall** on.
+
 ## Uninstall
 
 ```bash

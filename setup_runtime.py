@@ -509,7 +509,7 @@ def check(smoke=True):
 # ---- one-step setup: why this pick, the Hermes side, the Desktop next step -----------------------------------------
 PLUGIN = 'better-voice'
 REPO = 'FamiliarCow/hermes-better-voice'
-MACHINE_ENV = 'BETTER_VOICE_SETUP_MACHINE'   # tests: pretend to be another machine (JSON; only with --dry-run)
+MACHINE_ENV = 'BETTER_VOICE_SETUP_MACHINE'   # tests: describe a different machine (JSON; only with --dry-run)
 
 
 def detect_machine():

@@ -846,6 +846,35 @@ const verLess = (a, b) => {
   }
   return false
 }
+// This file's version: the app half. The Hermes half reports its own in /health, and the two update separately when
+// Hermes runs on another computer.
+const APP_VERSION = '1.1.1'
+// Settings → Version, from the last /health reply. Better Voice never checks the network: `update` is what Hermes's own
+// plugin check found (engine.py update_info). where: 'local' | 'remote' | 'unknown' (where the Hermes half runs).
+// → { text, hint, command, attn }; attn = the user has something to do.
+export function updateView(h, where = 'unknown', app = APP_VERSION) {
+  const running = h?.version
+  if (!running) return { text: `v${app}`, hint: '', command: '', attn: false }
+  const installed = h.update?.installed || running
+  const cmd = 'hermes plugins update better-voice'
+  if (installed !== running)
+    return { text: `v${installed} is installed; v${running} is still running`, hint: 'Restart Hermes, on the computer it runs on, to finish the update.', command: '', attn: true }
+  if (h.update?.available === true)
+    return { text: `Update available (you have v${running})`, hint: 'Update it in Capabilities → Plugins, or run this where Hermes runs:', command: cmd, attn: true }
+  if (verLess(running, app))
+    return { text: `Hermes has v${running}; this app has v${app}`, hint: 'Update the Hermes side. Run this where Hermes runs:', command: cmd, attn: true }
+  if (verLess(app, running)) {
+    const again = 'Capabilities → Plugins → Install from Git → FamiliarCow/hermes-better-voice, with Desktop and Force reinstall on.'
+    const reload = 'press ⌘K (Ctrl+K) → Reload desktop plugins.'
+    return {
+      text: `This app has v${app}; Hermes has v${running}`,
+      hint: where === 'local' ? `To finish the update, ${reload}` : where === 'remote' ? `Update this computer: ${again}` : `First ${reload} If this stays: ${again}`,
+      command: '',
+      attn: true
+    }
+  }
+  return { text: `v${running}${h.update?.available === false ? ' · up to date' : ''}`, hint: '', command: '', attn: false }
+}
 // What the "Audio control on this computer" row says and offers, from createDucker().resolve()'s answer.
 // `seen` = a helper has answered with the right key on this computer before (so silence means "not responding").
 // attn: needs the user (accent button + a one-line hint under it).
@@ -1895,7 +1924,7 @@ export default {
         set = ownRow(speak, 'settings', 'menuitem')
         st.after(set)
       }
-      paintRow(set, { portal, label: 'Better Voice settings', chevron: true })
+      paintRow(set, { portal, label: updateView(lastHealth).attn ? 'Better Voice settings · update' : 'Better Voice settings', chevron: true })
     }
     // the classic fan (VoiceFan: hover the mic): its discs are [Read replies aloud, wake word]; the first is rerouted
     function syncFan() {
@@ -6293,10 +6322,29 @@ export default {
         ])
       ])
     ]
+    // Version and updates: first on the page when there is something to do, last otherwise.
+    const versionSection = v =>
+      Section('sVersion', 'Version', [
+        jsx(ListRow, {
+          key: 'version',
+          title: v.text,
+          description: v.hint || 'Hermes checks for plugin updates by itself, once a day unless you changed that.'
+        }),
+        v.command ? jsx(EngineCommand, { key: 'cmd', command: v.command }) : null
+      ])
     function SettingsPage() {
       const p = useValue(prefs)
+      const [ver, setVer] = useState(() => updateView(lastHealth))
+      useEffect(() => {
+        let alive = true
+        Promise.all([api('/health').catch(() => null), gatewayWhere()]).then(([h, w]) => alive && setVer(updateView(h, w)))
+        return () => {
+          alive = false
+        }
+      }, [])
       return jsxs('div', {
         children: [
+          ver.attn ? versionSection(ver) : null,
           Section('sRecord', 'Recording', [
           jsx(ListRow, {
             key: 'trigger',
@@ -6451,7 +6499,8 @@ export default {
             checked: p.replaceVoice,
             onChange: on => update({ replaceVoice: on })
           })
-          ])
+          ]),
+          ver.attn ? null : versionSection(ver)
         ]
       })
     }
