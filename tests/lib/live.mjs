@@ -72,7 +72,7 @@ G.AudioContext = window.AudioContext = FakeAC
 // the world a scenario can change: texts = what the backend hears, take by take
 export const env = {}
 const reset = () =>
-  Object.assign(env, { proc: null, acFails: false, gumDelay: 0, mics: new Set(), texts: [], takes: new Map(), rest: null, chat: { a: 'rA', s: 'sA' }, busy: {}, drafts: {}, sent: [], calls: [], posts: [], toasts: [] })
+  Object.assign(env, { proc: null, acFails: false, gumDelay: 0, mics: new Set(), texts: [], takes: new Map(), rest: null, owner: { connectionId: 'local', profile: 'default' }, bar: null, chat: { a: 'rA', s: 'sA' }, busy: {}, drafts: {}, sent: [], calls: [], posts: [], toasts: [] })
 reset()
 let gum = 0
 Object.defineProperty(window.navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: async () => {
@@ -167,11 +167,11 @@ G.__host = {
 const subs = new Set()
 const atom = get => ({ get, listen: f => (subs.add(f), () => subs.delete(f)) })
 G.__host.state = {
-  focusedSessionOwner: atom(() => ({ connectionId: 'local', profile: 'default' })),
+  focusedSessionOwner: atom(() => env.owner),
   focusedSessionId: atom(() => env.chat.a),
   activeSessionId: atom(() => env.chat.a),
   focusedStoredSessionId: atom(() => env.chat.s),
-  profile: atom(() => 'default'),
+  profile: atom(() => env.owner.profile),
   connectionId: atom(() => 'local'),
   busy: atom(() => !!env.busy[env.chat.a]),
   busyBySession: atom(() => env.busy)
@@ -195,8 +195,8 @@ const host = globalThis.__host
 const pluginSettingsHref = id => '/settings/plugins/' + id
 const useValue = a => a?.get?.()
 `)
-    .replace(/^import \{[^}]*\} from 'react'\n/m, 'const useEffect = () => {}, useRef = v => ({ current: v }), useState = v => [v, () => {}]\n')
-    .replace(/^import \{[^}]*\} from 'react\/jsx-runtime'\n/m, 'const jsx = () => null, jsxs = () => null\n')
+    .replace(/^import \{[^}]*\} from 'react'\n/m, 'const useEffect = () => {}, useRef = v => ({ current: v }), useState = v => [v === null ? "main" : v, () => {}]\n') // null: the composer VoiceBar sits in
+    .replace(/^import \{[^}]*\} from 'react\/jsx-runtime'\n/m, 'const jsx = (type, props) => ({ type, props: props || {} }), jsxs = jsx\n')
 const out = join(mkdtempSync(join(tmpdir(), 'bv-live-')), 'plugin.mjs')
 writeFileSync(out, strip(src))
 const plugin = await import(pathToFileURL(out).href)
@@ -250,7 +250,7 @@ export const run = async (name, settings, fn) => {
       const id = track(setTimeout(f, ms), clearTimeout)
       return () => clearTimeout(id) // Hermes returns a stop function, not an id
     },
-    register() {},
+    register: c => c.id === 'bar' && (env.bar = c.render),
     registerSettingsPage() {},
     onDispose: f => offs.push(f),
     onEvent: () => () => {},
@@ -318,4 +318,18 @@ export const until = async (f, ms = 4000) => {
     await sleep(20)
   }
   return false
+}
+
+// what the row above the composer (VoiceBar) shows now, as plain nodes
+export const barNodes = () => {
+  const out = []
+  const walk = n => {
+    if (Array.isArray(n)) return n.forEach(walk)
+    if (!n || typeof n !== 'object') return
+    out.push(n)
+    walk(n.props.children)
+  }
+  const el = env.bar()
+  walk(el.type(el.props).props.children)
+  return out
 }

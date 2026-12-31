@@ -1266,11 +1266,15 @@ export const awayMissText = (title, unknown = false) =>
   unknown
     ? `Your message to ${title || 'that chat'} may not have been sent — Hermes didn't answer. Check that chat`
     : `Your message to ${title || 'that chat'} wasn't sent — it's in that chat's draft`
-// Inline row text for an agent whose gateway has no better-voice routes.
-export function missingText(profile, gatewayProfile) {
-  if (profile && gatewayProfile && profile !== gatewayProfile)
-    return `Better Voice isn't set up for the ${profile} agent, so dictation is off in its chats.`
-  return 'Better Voice is turned off in Hermes (an update can do this). Run: hermes plugins enable better-voice'
+// Inline row text after an attempt to dictate in a chat whose profile has no better-voice routes (not installed there,
+// or not enabled: both answer 404, so the row gives the fix for each).
+export function missingText(profile) {
+  const cli = profile ? `hermes -p ${profile}` : 'hermes'
+  return (
+    `Better Voice isn't on for ${profile ? `the ${profile}` : 'this'} profile. Turn it on for that profile in Capabilities → Plugins, ` +
+    `or where Hermes runs: ${cli} plugins enable better-voice ` +
+    `(not installed there yet: ${cli} plugins install FamiliarCow/hermes-better-voice --enable)`
+  )
 }
 
 // ── hands-free mode: pure helpers (tests/handsfree.mjs) ──
@@ -1584,8 +1588,8 @@ export default {
       return o?.connectionId ? { connectionId: String(o.connectionId), profile: String(o.profile || '') } : null
     }
     const health = scopeHealth()
-    const notices = new Map() // scope key -> inline row text (a take that could not start); missing routes are derived
-    const noticeOff = new Set() // scope keys whose row was dismissed (this app session)
+    const notices = new Map() // scope key -> inline row text (a take that could not start)
+    let missed = null // { key, chat }: dictation was tried in this chat, whose profile has no Better Voice (missingText row)
     // a call for a take of another agent waits until that agent's chat is focused again (ctx.rest can't address it)
     const later = new Map() // scope key -> [fn]
     const forScope = (t, fn) => {
@@ -2000,7 +2004,7 @@ export default {
       if (what === 'speak') update({ speakReplies: !P().speakReplies })
       else if (what === 'hf') {
         if (hf.on) hfStop('menu')
-        else if (S.healthy) {
+        else if (!blocked()) {
           if (!P().handsFree) update({ handsFree: true }) // the user asked for it here: the feature turns on
           hfStart(targetNow())
         }
@@ -2706,13 +2710,13 @@ export default {
       if (NOT_FOUND.test(String(e?.message || e))) {
         health.record(t.scope, null, e)
         syncScope()
+        missed = { key: t.scope, chat: { stored: t.stored, addr: t.addr } }
         endTake(t, 'missing')
         return true
       }
       await checkHealth()
       if (t.aborted || health.ready(t.scope)) return false
       notices.set(t.scope, 'Better Voice could not reach its backend, so that dictation stopped. Its audio is kept: ⌘K → "Better Voice: retry failed dictations".')
-      noticeOff.delete(t.scope)
       endTake(t, 'unreachable')
       return true
     }
@@ -4089,8 +4093,23 @@ export default {
       later.delete(s.key)
       for (const fn of fns || []) fn() // deletes/acks held for this agent
     }
+    // May this chat's profile lack Better Voice? (its routes answered 404, or it has not answered yet)
+    const maybeMissing = () => S.serverOff || !health.known(scopeNow().key)
+    // Every deliberate attempt to dictate asks this first. True = it can't start here. If the profile has no Better
+    // Voice, the composer row says so and how to fix it; that row never shows without an attempt.
+    const blocked = () => {
+      syncScope()
+      if (S.healthy) return false
+      if (maybeMissing()) {
+        missed = { key: scopeNow().key, chat: chatNow() }
+        if (S.serverOff) checkHealth() // it may have been turned on since the last check
+        notify()
+      }
+      return true
+    }
     const checkHealth = async () => {
       const key = scopeNow().key // the scope this request goes to (read synchronously, like pluginRest)
+      const was = health.get(key)
       try {
         const r = await api('/health')
         if (key === scopeNow().key) lastHealth = r // the voice menu's engine line
@@ -4102,8 +4121,11 @@ export default {
           }
         }
       } catch (err) {
-        health.record(key, null, err)
+        // the routes went away under a dictation in progress: that is a real error, not a passive banner
+        if (health.record(key, null, err).missing && !was?.missing && key === scopeNow().key && (hf.on || S.takes.some(t => t.scope === key && !t.aborted && PENDING.has(t.state))))
+          missed = { key, chat: chatNow() }
       }
+      if (missed?.key === key && !health.get(key)?.missing) missed = null // available again, or a different problem
       syncScope()
       notify()
     }
@@ -4170,6 +4192,7 @@ export default {
       const moved = !sameChat(now, chatSeen)
       chatSeen = now
       hfCheckChat(now)
+      if (missed && (missed.key !== scopeNow().key || !sameChat(missed.chat, now))) missed = null
       if (moved) keepEating()
       if (moved) {
         disarmHold()
@@ -4417,7 +4440,7 @@ export default {
     }
     // adopt: a take the mic tap already started (its first words are kept)
     const hfStart = async (target = focusedTarget(), { adopt = null } = {}) => {
-      if (hf.on || disposed || !S.healthy) return false
+      if (hf.on || disposed || blocked()) return false
       hf.on = true
       hf.session++
       hfNote = null
@@ -4656,7 +4679,8 @@ export default {
       const mine = hold
       // Warm the mic part-way through arming so the first word is not clipped. Never for Space: people type it, a slow
       // tap outlasts any cutoff short of the hold delay, and each one lit the macOS mic indicator.
-      if (spec.code !== 'Space') mine.warm = setTimeout(() => {
+      // Nor where Better Voice is missing (spec.off): nothing can start there.
+      if (spec.code !== 'Space' && !spec.off) mine.warm = setTimeout(() => {
         if (hold !== mine || disposed) return
         mine.warmed = true
         ensureMic().catch(() => {})
@@ -4665,7 +4689,7 @@ export default {
         if (hold !== mine || disposed) return
         mine.started = true
         onStart?.()
-        startTake(target, true)
+        if (!blocked()) startTake(target, true)
       }, delay)
     }
     const eat = e => {
@@ -4699,7 +4723,10 @@ export default {
         if (!e.repeat) hfToggle('key')
         return
       }
-      if (!S.healthy) return
+      // No Better Voice in this chat's profile: a completed hold still gets an answer (blocked), but until then the
+      // key keeps its stock action, so typing there is untouched.
+      const off = !S.healthy
+      if (off && !maybeMissing()) return
       if (hold && hold.kind === 'key' && !hold.started && e.code !== hold.code) {
         disarmHold() // any other key first = typing / a shortcut, not a hold
         return
@@ -4732,7 +4759,7 @@ export default {
           return
         }
         if (S.recording) return
-        box.focus()
+        if (!off) box.focus()
         el = box
         redirected = true
       }
@@ -4741,8 +4768,19 @@ export default {
       const target = targetOf(el)
       if (code !== 'Space') {
         // a non-typing key: no text conflict, so plain hold-for-delay; its own action is suppressed
-        eat(e)
-        armHold({ kind: 'key', code }, target, P().holdDelayMs)
+        if (!off) eat(e)
+        armHold({ kind: 'key', code, off }, target, P().holdDelayMs)
+        return
+      }
+      if (off && (redirected || emptyBox || window.getSelection()?.isCollapsed !== false)) {
+        const before = editorText(el)
+        armHold({ kind: 'key', code, emptyBox, off }, target, P().holdDelayMs + (emptyBox ? 0 : 100), () => {
+          // it was a hold: take back the one space this press typed, if that is all that changed
+          const now = readSel(target)
+          const norm = s => s.replace(/\u00a0/g, ' ')
+          if (now && now.start === now.end && now.start > 0 && norm(now.full[now.start - 1]) === ' ' && norm(now.full.slice(0, now.start - 1) + now.full.slice(now.start)) === norm(before))
+            document.execCommand('delete')
+        })
         return
       }
       if (redirected) {
@@ -4784,7 +4822,7 @@ export default {
         if (!hold) return eat(e)
       }
       if (!hold || hold.kind !== 'key' || e.code !== hold.code) return
-      eat(e)
+      if (!hold.off || hold.started) eat(e)
       releaseHold()
     }
 
@@ -4803,19 +4841,21 @@ export default {
         return
       }
       if (hold && hold.kind === 'mouse' && e.button === hold.button) return eat(e)
-      if (!S.healthy || !mouseTriggerFor(P(), e.button)) return
+      const off = !S.healthy // as in onKeyDown: a click there keeps its stock action, a completed hold is answered
+      if ((off && !maybeMissing()) || !mouseTriggerFor(P(), e.button)) return
       const box = composerFormOf(e.target)
       if (!box) return
-      eat(e)
+      if (!off) eat(e)
       if (hold || S.recording) {
         // the other trigger (or any trigger mid-take) does nothing; still no autoscroll/back/paste on its release
         swallow = { button: e.button, until: Date.now() + 1000 }
         return
       }
-      armHold({ kind: 'mouse', button: e.button }, targetOf(box), P().holdDelayMs)
+      armHold({ kind: 'mouse', button: e.button, off }, targetOf(box), P().holdDelayMs)
     }
     const onMouseUp = e => {
       if (hold && hold.kind === 'mouse' && e.button === hold.button) {
+        if (hold.off && !hold.started) return releaseHold()
         eat(e)
         swallow = { button: e.button, until: Date.now() + 1000 }
         releaseHold()
@@ -4828,7 +4868,8 @@ export default {
     }
 
     // the Portal Dictate button while Better Voice owns it (replaceVoice): Hermes's own dictation must never start
-    // from it, even while the backend is unreachable (then the press does nothing; the bar says why)
+    // from it, even while the backend is unreachable (then the press does nothing) or missing in
+    // this profile (then the composer row says so)
     const ownedDictate = b => !!b && !!P().replaceVoice && isDictateBtn(b)
     const micBtn = e => {
       const b = e.target instanceof Element ? e.target.closest('button') : null
@@ -4848,7 +4889,10 @@ export default {
       const btn = micBtn(e)
       if (!btn) return
       if (!S.healthy) {
-        if (ownedDictate(btn)) eat(e) // never Hermes's dictation; the classic mic falls back to it as before
+        if (ownedDictate(btn)) {
+          eat(e) // never Hermes's dictation; the classic mic falls back to it as before
+          blocked()
+        }
         return
       }
       e.preventDefault()
@@ -4900,7 +4944,10 @@ export default {
       if (menuClick(e)) return // Better Voice's rows in Hermes's voice menus (replaceVoice)
       if (!S.healthy) {
         const b = e.target instanceof Element ? e.target.closest('button') : null
-        if (ownedDictate(b)) eat(e)
+        if (ownedDictate(b)) {
+          eat(e)
+          if (e.detail === 0) blocked() // Enter / Space on the button (a pointer press was answered on the way down)
+        }
         return
       }
       const di = dictItem(e)
@@ -4924,7 +4971,7 @@ export default {
     const onDictationRequest = e => {
       if (!P().replaceVoice) return
       e.stopImmediatePropagation()
-      if (!S.healthy) return
+      if (blocked()) return
       const target = typeof e.detail?.target === 'string' && e.detail.target ? e.detail.target : focusedTarget()
       micToggle(target, 'mic')
     }
@@ -5361,11 +5408,13 @@ export default {
           )
         }
       }
-      // one inline row for the focused chat's agent: its gateway has no better-voice routes, or a take could not start
+      // one inline row for the focused chat's agent: dictation was tried and its profile has no Better Voice, or a take
+      // could not start
       const sc = scopeNow()
-      const note = S.serverOff && !S.healthy ? missingText(sc.profile, rd(host.state?.gatewayProfile, '')) : notices.get(sc.key)
+      const tried = missed && missed.key === sc.key && sameChat(missed.chat, focusedChat)
+      const note = tried && S.serverOff && !S.healthy ? missingText(sc.profile) : notices.get(sc.key)
       const offRow =
-        target && note && !noticeOff.has(sc.key) && target === focusedTarget()
+        target && note && target === focusedTarget()
           ? jsxs('div', {
               key: 'off',
               role: 'status',
@@ -5384,7 +5433,7 @@ export default {
                   onClick: e => {
                     e.preventDefault()
                     e.stopPropagation()
-                    noticeOff.add(sc.key)
+                    missed = null
                     notices.delete(sc.key)
                     notify()
                   },

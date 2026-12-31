@@ -77,15 +77,14 @@ eq('never send into the newly focused chat', maySend(A, B), false)
 eq('a detached take never sends, even back in its chat', maySend(A, A, true), false)
 
 // ── inline row ──
-eq('other agent without the plugin', missingText('near-bot', 'default'),
-  "Better Voice isn't set up for the near-bot agent, so dictation is off in its chats.")
-eq('own gateway: plugin switched off message', missingText('default', 'default').startsWith('Better Voice is turned off in Hermes'), true)
-eq('unknown gateway profile: server message', missingText('near-bot', '').startsWith('Better Voice is turned off'), true)
+eq('names the profile and the fix', missingText('near-bot'),
+  "Better Voice isn't on for the near-bot profile. Turn it on for that profile in Capabilities → Plugins, or where Hermes runs: hermes -p near-bot plugins enable better-voice (not installed there yet: hermes -p near-bot plugins install FamiliarCow/hermes-better-voice --enable)")
+eq('unknown profile: no name, no -p', [missingText('').startsWith("Better Voice isn't on for this profile."), missingText('').includes('-p')], [true, false])
 
 // ── wiring lint: the guards that keep a failed/switched take from sending or landing in the wrong chat ──
 const has = (name, re) => eq(`wiring: ${name}`, re.test(orig), true)
 has('first /takes failure goes through startFailed', /catch \(e\) \{[\s\S]{0,200}startFailed\(t, e\)/)
-has('404 at start ends the take as missing (no insert/no send)', /NOT_FOUND\.test[\s\S]{0,120}endTake\(t, 'missing'\)/)
+has('404 at start ends the take as missing (no insert/no send)', /NOT_FOUND\.test[\s\S]{0,240}endTake\(t, 'missing'\)/)
 has('pump pauses while another agent is focused', /const pump = async t => \{[\s\S]{0,200}t\.scope !== scopeNow\(\)\.key/)
 has('poll pauses while another agent is focused', /if \(t\.scope !== scopeNow\(\)\.key\) continue/)
 has('sendNow refuses a chat that is not focused', /maySend\(\{ stored, addr \}, chatNow\(\)\)\) return/)

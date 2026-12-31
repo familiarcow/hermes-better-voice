@@ -3,7 +3,8 @@
 ## Unreleased (Updates)
 - **Settings → Version** says when an update is available, when Hermes needs a restart to finish one, and when the app half and the Hermes half are on different versions (they update separately when Hermes runs on another computer). The voice menu's settings row says "update" too. It reads the result of Hermes's own daily plugin check; Better Voice makes no network request for it.
 - **Fix: Hermes held automatic updates of Better Voice for review.** Its security scan misread a code comment in `setup_runtime.py`.
-- Tests: `tests/updates.py`, `tests/updates.mjs`.
+- **No more banner in chats whose profile doesn't have Better Voice.** The row used to show as soon as such a chat was opened. Now nothing shows until you try to dictate there (a completed hold, the Dictate button, hands-free, or Hermes's dictation shortcut). Then the row names the profile and gives the fix, and the mic stays closed. It goes on ✕, on a chat switch, or once Better Voice is on there; trying again shows it again.
+- Tests: `tests/updates.py`, `tests/updates.mjs`, `tests/quietbanner.mjs`.
 
 ## 1.1.1 (2026-12-22)
 - **Fix: the microphone stayed open (macOS orange dot) after typing a space.** Pressing Space in a composer warms the mic so a hold never clips the first word; a plain tap that never became a take didn't close it. It now closes 2 s after such a tap, and when a take is abandoned while the mic was still opening (chat switched, cancelled, hands-free stopped).

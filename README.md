@@ -457,6 +457,7 @@ node tests/duck_client.mjs                              # lower-audio client: ho
 node tests/autosetup.mjs                                # lower-audio settings states and helper setup
 node tests/mic_worklet.mjs                              # mic capture blocks and fallback
 node tests/anim.mjs                                     # text animations and motion tokens
+node tests/quietbanner.mjs                              # profile without Better Voice: silent until you try to dictate
 node tests/dictatebtn.mjs                               # Dictate button / shortcut / voice menus (jsdom, real plugin.js)
 ```
 

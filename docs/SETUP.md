@@ -222,8 +222,12 @@ For example Hermes on a Mac mini or a Linux box, and Hermes Desktop on your lapt
   "Sending to …" row with a ✕ to cancel (the text then stays in that chat's draft). If it can't be sent, a row says
   so, the text stays in that chat's draft, and **Open chat** takes you there. It is never sent twice.
 - **Enter pressed during a take**, then you switch: that queued send is cancelled. The text still lands in its chat.
-- **A chat whose agent doesn't have Better Voice** (another Hermes profile): one row says dictation is off there,
-  and Space types a space as usual.
+- **A chat whose agent doesn't have Better Voice** (another Hermes profile): nothing is shown, and typing works as usual.
+  If you try to dictate there (hold Space or your own trigger, tap **Dictate**, start hands-free, or use Hermes's
+  dictation shortcut), a row says Better Voice isn't on for that profile and how to turn it on. The mic stays closed.
+  ✕ dismisses the row; it also goes when you switch chats or once Better Voice is on there. To turn it on, use
+  Capabilities → Plugins for that profile, or run this where Hermes runs: `hermes -p <profile> plugins enable better-voice`
+  (not installed there yet: `hermes -p <profile> plugins install FamiliarCow/hermes-better-voice --enable`).
 
 ## Still stuck?
 
