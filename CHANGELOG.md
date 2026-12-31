@@ -1,6 +1,35 @@
 # Changelog
 
-## Unreleased (Updates)
+## 1.1.2 (2026-12-30)
+Mic, sending and text-placement fixes, update notices in Settings, and no banner on profiles without Better Voice.
+
+### Microphone and holds
+- **Fix: the microphone came on for a moment while typing.** Space no longer opens the mic until the press becomes a hold. Other keys and mouse buttons open it after 120 ms.
+- Fix: the mic could stay open if a key was down when it was due to close, or if it opened late.
+- A second hold that starts while the mic is still opening is recorded.
+- Holding Space outside a text field uses the focused chat's composer. Holding it in the middle of text no longer leaves an extra space.
+- A press that is taken away (for example by a chat switch) no longer starts hands-free or types a run of spaces.
+- Escape discards only takes of the chat on screen.
+
+### Hands-free and sending
+- "Send it" is no longer lost when another take starts. Turning off send-after-pause stops its countdown.
+- Push-to-talk inside hands-free gives one take, and Escape cancels that take first.
+- A modifier used as the hands-free key acts only when pressed on its own, never as part of a shortcut or click.
+- The first message of a new chat no longer stops hands-free or drops a dictation.
+- A scheduled send still goes after a chat switch. A message waiting for Hermes to finish is not sent while you are typing in it, and clicking Send or emptying the message ends its auto-send.
+
+### Text
+- Dictated text lands on the caret's own line, in the order it was said.
+- "Scratch that" also removes a sentence that landed in the middle of the text.
+- Remove fillers removes only um, uh, uhm, erm and hmm. It keeps "mm", "err", "ah" and anything in capitals.
+
+### Long takes and recovery
+- A take stops at the 10-minute limit and says so, instead of silently losing the rest.
+- After an upload gap or a gateway restart the take is sent again, and half a take is never passed off as finished.
+- Failed takes can be retried, and deleting a take's audio also deletes its details.
+- Voice messages are read with ffmpeg when `av` is not installed, and a file transcription that times out is cancelled.
+
+### Updates and profiles
 - **Settings → Version** says when an update is available, when Hermes needs a restart to finish one, and when the app half and the Hermes half are on different versions (they update separately when Hermes runs on another computer). The voice menu's settings row says "update" too. It reads the result of Hermes's own daily plugin check; Better Voice makes no network request for it.
 - **Fix: Hermes held automatic updates of Better Voice for review.** Its security scan misread a code comment in `setup_runtime.py`.
 - **No more banner in chats whose profile doesn't have Better Voice.** The row used to show as soon as such a chat was opened. Now nothing shows until you try to dictate there (a completed hold, the Dictate button, hands-free, or Hermes's dictation shortcut). Then the row names the profile and gives the fix, and the mic stays closed. It goes on ✕, on a chat switch, or once Better Voice is on there; trying again shows it again.

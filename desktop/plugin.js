@@ -1,5 +1,5 @@
 /**
- * better-voice (desktop half) v1.1.1 — local dictation that never loses speech.
+ * better-voice (desktop half) v1.1.2 — local dictation that never loses speech.
  *
  *  - Settings → Plugins → Better Voice (or ⌘K → "Better Voice: settings"): hold-to-talk trigger, hold delay, beeps,
  *    insert style, live preview, hide the voice-mode button, auto-send after a take lands, include attachments.
@@ -848,7 +848,7 @@ const verLess = (a, b) => {
 }
 // This file's version: the app half. The Hermes half reports its own in /health, and the two update separately when
 // Hermes runs on another computer.
-const APP_VERSION = '1.1.1'
+const APP_VERSION = '1.1.2'
 // Settings → Version, from the last /health reply. Better Voice never checks the network: `update` is what Hermes's own
 // plugin check found (engine.py update_info). where: 'local' | 'remote' | 'unknown' (where the Hermes half runs).
 // → { text, hint, command, attn }; attn = the user has something to do.
